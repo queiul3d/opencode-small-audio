@@ -908,7 +908,7 @@ export default plugin.defineWindow((ctx) => {
           seekBarNode(view, pos, dur, { key: "seek" }),
           ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
             ui.row({ gap: 8, align: "center" }, [
-              ui.text(fmt(pos) + " / " + fmt(dur), { size: 12, color: "text-weak" }),
+              ui.text(fmt(pos) + " / " + fmt(dur), { w: 76, size: 12, tabular: true, color: "text-weak" }),
               tip(playInfo + (S.label ? " · " + S.label : ""), ui.iconButton({
                 icon: S.status === "playing" ? "pause" : "play",
                 label: playInfo,
@@ -1158,7 +1158,7 @@ export default plugin.defineWindow((ctx) => {
               ui.frame({ direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 }, [
                 ui.row({ gap: 8, align: "center", w: "full" }, [
                   seekBarNode(view, S.scrubbing ? S.scrubPos : barPos, barDur, { key: "bar-seek", grow: 1 }),
-                  ui.text(fmt(barPos) + " / " + fmt(barDur), { size: 12, tabular: true, color: "text-weak" }),
+                  ui.text(fmt(barPos) + " / " + fmt(barDur), { w: 76, size: 12, tabular: true, color: "text-weak" }),
                 ]),
                 ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
                   ui.row({ gap: 8, align: "center" }, [
