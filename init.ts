@@ -271,7 +271,7 @@ export default plugin.defineWindow((ctx) => {
             noteId = ComposerSvc.AttachNote({ title: "Song info — " + (meta.label || basename(item.src)), text: infoText })
           } catch (err) { ConsoleSvc.Error("small-audio: attach note threw: " + String(err)) }
           if (id || noteId) {
-            attachedBySrc.set(item.src, { fileId: id, noteId })
+            attachedBySrc.set(item.src, { fileId: id, noteId, preview })
             attachedVersion++
             fire()
           }
@@ -313,10 +313,33 @@ export default plugin.defineWindow((ctx) => {
 
   // Drives the seek bar/clock while playing.
   let lastSec = -1
+  let attPoll = 0
   if (typeof task !== "undefined" && task && typeof task.spawn === "function" && typeof task.wait === "function") {
     task.spawn(async () => {
       for (;;) {
         try { await task.wait(0.25) } catch (err) { break }
+        // Detect attachments the user removed manually from the composer:
+        // empty composer clears all; otherwise probe the file attachment
+        // id every ~2s (UpdateAttachment returns false once it's gone).
+        if (attachedBySrc.size) {
+          attPoll++
+          let cleared = false
+          try {
+            if (ComposerSvc.IsEmpty()) { attachedBySrc.clear(); cleared = true }
+          } catch (err) {}
+          if (!cleared && attPoll % 8 === 0) {
+            for (const pair of Array.from(attachedBySrc.entries())) {
+              const src = pair[0]
+              const entry = pair[1]
+              if (entry.fileId) {
+                let alive = null
+                try { alive = ComposerSvc.UpdateAttachment(entry.fileId, { preview: entry.preview }) } catch (err) {}
+                if (alive === false) { attachedBySrc.delete(src); cleared = true }
+              }
+            }
+          }
+          if (cleared) { attachedVersion++; fire() }
+        }
         if (S.status !== "playing") { lastSec = -1; continue }
         if (hasNativeSeek) {
           let p = null
