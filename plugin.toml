@@ -1,6 +1,6 @@
 id = "small-audio"
 name = "Small Audio"
-version = "1.9.6"
+version = "1.9.7"
 contract = "1.23"
 entry = "init.ts"
 capabilities = ["process"]

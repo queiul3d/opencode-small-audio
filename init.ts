@@ -781,10 +781,10 @@ export default plugin.defineWindow((ctx) => {
         const glyph = isFlash
           ? ui.text("★", { size: 13, weight: "semibold" })
           : current && S.status === "playing"
-            ? ui.icon("pause", { size: 12 })
+            ? ui.icon("pause", { size: 15 })
             : current && S.status === "paused"
-              ? ui.icon("play", { size: 12 })
-              : ui.icon("play", { size: 12, color: "text-weak" })
+              ? ui.icon("play", { size: 15 })
+              : ui.icon("play", { size: 15, color: "text-weak" })
         // Full-width row: `selected` paints the background across the whole
         // row for the current song. Glyph pinned left, a matching spacer on
         // the right keeps the label centered as before.
@@ -1037,10 +1037,10 @@ export default plugin.defineWindow((ctx) => {
           const current = item.src === S.src
           const d = durations.get(item.src) || 0
           const glyph = current && S.status === "playing"
-            ? ui.icon("pause", { size: 12 })
+            ? ui.icon("pause", { size: 15 })
             : current && S.status === "paused"
-              ? ui.icon("play", { size: 12 })
-              : ui.icon("play", { size: 12, color: "text-weak" })
+              ? ui.icon("play", { size: 15 })
+              : ui.icon("play", { size: 15, color: "text-weak" })
           return ui.frame(
             {
               direction: "row", align: "center", justify: "between", w: "full", radius: 6, px: 8, py: 8,
