@@ -115,6 +115,8 @@ function parse(code) {
       .replace(/\\r\\n/g, "\n")
       .replace(/\\n/g, "\n")
       .replace(/\r\n?/g, "\n")
+      .replace(/[ \t]+\/[ \t]+/g, "\n")
+      .replace(/[ \t]+\/[ \t]*$/gm, "\n")
       .trim()
     it.lyrics = lyr || null
     delete it.lyricsLines
