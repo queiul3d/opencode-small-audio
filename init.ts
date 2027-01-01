@@ -304,81 +304,6 @@ export default plugin.defineWindow((ctx) => {
     else void fn()
   }
 
-  // Thumb-less bar (thin track + accent fill) drawn on a canvas, used for
-  // seek and volume instead of ui.slider (which has no hide-thumb option).
-  // Click or drag anywhere on the bar; nx is the normalized pointer x.
-  let seekDrag = false
-  let volDrag = false
-  function flatBar(view, o) {
-    const W = 1000, H = 16, barH = 4, y = (H - barH) / 2
-    const frac = Math.max(0, Math.min(1, Number(o.frac) || 0))
-    const fillW = frac <= 0 ? 0 : Math.max(barH, frac * W)
-    const shapes = [
-      { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: o.track || "surface-3" },
-    ]
-    if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: o.fill || "accent" })
-    const active = !o.disabled
-    // The interactive layer is a frame with onDrag (down/move/up + fx in
-    // 0..1); canvas pointer events did not register clicks reliably, and
-    // the canvas child only draws the bar.
-    const props = {
-      direction: "row", align: "center", h: H,
-      cursor: active ? "pointer" : "default",
-      label: o.label || "bar",
-      onDrag: view.Handler((ev) => {
-        if (!active || !ev) return
-        const f = typeof ev.fx === "number" ? Math.max(0, Math.min(1, ev.fx)) : null
-        if (ev.phase === "down") { if (f !== null && o.down) o.down(f) }
-        else if (ev.phase === "move") { if (f !== null && o.move) o.move(f) }
-        else if (ev.phase === "up") { if (o.up) o.up(ev.cancelled ? null : f) }
-      }),
-    }
-    if (o.key) props.key = o.key
-    if (o.w !== undefined) props.w = o.w
-    if (o.grow !== undefined) props.grow = o.grow
-    return ui.frame(props, [
-      ui.canvas({ w: "full", h: H, viewBox: [W, H], shapes }),
-    ])
-  }
-
-  function seekBarNode(view, pos, dur, extra) {
-    const disabled = !dur || !S.src
-    return flatBar(view, Object.assign({
-      label: "Seek",
-      frac: dur > 0 ? pos / dur : 0,
-      disabled,
-      // No fire() during down/move: the bar applies the seek on release and
-      // any redraw mid-drag risks dropping the gesture.
-      down: (f) => {
-        if (disabled) return
-        seekDrag = true
-        S.scrubbing = true
-        S.scrubPos = f * dur
-      },
-      move: (f) => {
-        if (!seekDrag || disabled) return
-        S.scrubPos = f * dur
-      },
-      up: (f) => {
-        if (!seekDrag) return
-        seekDrag = false
-        if (disabled) return
-        const t = (f !== null ? f : dur > 0 ? S.scrubPos / dur : 0) * dur
-        seekTo(t)
-      },
-    }, extra || {}))
-  }
-
-  function volumeBarNode(view, extra) {
-    return flatBar(view, Object.assign({
-      label: "Volume",
-      frac: S.muted ? 0 : S.volume,
-      down: (f) => { volDrag = true; setVolume(f, true) },
-      move: (f) => { if (volDrag) setVolume(f, true) },
-      up: (f) => { if (!volDrag) return; volDrag = false; setVolume(f !== null ? f : S.volume) },
-    }, extra || {}))
-  }
-
   function clockPos() {
     if (S.status === "playing") {
       const p = S.offset + (Date.now() - S.segStart) / 1000
@@ -416,10 +341,6 @@ export default plugin.defineWindow((ctx) => {
           }
           if (cleared) { attachedVersion++; fire() }
         }
-        // While the user is dragging a bar (seek/volume), skip ticking and
-        // redraws: a re-render mid-gesture can drop the drag before its up
-        // phase, leaving the seek uncommitted.
-        if (S.scrubbing || volDrag) continue
         if (S.status !== "playing") { lastSec = -1; continue }
         // Smooth clock: advance from Date.now() and only correct against the
         // host's Audio.Position() when it drifts >1.2s. Resetting the clock
@@ -858,11 +779,11 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  function setVolume(v, silent) {
+  function setVolume(v) {
     S.volume = Math.max(0, Math.min(1, v))
     if (S.volume > 0) { S.muted = false; S.prevVolume = S.volume }
     safe(() => Audio.SetVolume(S.muted ? 0 : S.volume))
-    if (!silent) fire()
+    fire()
   }
 
   function toggleMute() {
@@ -981,7 +902,22 @@ export default plugin.defineWindow((ctx) => {
             ),
           ]),
           ui.col({ gap: 2 }, trackRows),
-          seekBarNode(view, pos, dur, { key: "seek" }),
+          ui.slider({
+            key: "seek",
+            value: pos,
+            min: 0,
+            max: Math.max(dur, 0.001),
+            step: 0.1,
+            disabled: !dur || !S.src,
+            onChange: view.Handler((ev) => {
+              if (!ev || typeof ev.numberValue !== "number") return
+              if (ev.committed === false) {
+                S.scrubbing = true; S.scrubPos = ev.numberValue; fire()
+              } else {
+                seekTo(ev.numberValue)
+              }
+            }),
+          }),
           ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
             ui.row({ gap: 8, align: "center" }, [
               ui.text(fmt(pos) + " / " + fmt(dur), { size: 12, color: "text-weak" }),
@@ -1004,7 +940,15 @@ export default plugin.defineWindow((ctx) => {
               tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
               ...(items.length > 1 ? [tip(S.autoplay ? "Auto-next: on" : "Auto-next: off", ui.iconButton({ icon: "chevron-double-right", label: "Auto-next", size: "small", variant: S.autoplay ? "primary" : "ghost", pressed: S.autoplay, onPress: view.Handler(() => { S.autoplay = !S.autoplay; fire() }) }))] : []),
               tip(S.muted ? "Unmute" : "Mute", ui.iconButton({ icon: S.muted ? "volume-off" : "volume-on", label: S.muted ? "Unmute" : "Mute", size: "small", variant: "ghost", pressed: S.muted, onPress: view.Handler(() => toggleMute()) })),
-              volumeBarNode(view, { key: "volume", w: 90 }),
+              ui.slider({
+                key: "volume",
+                w: 90,
+                value: Math.round((S.muted ? 0 : S.volume) * 100),
+                min: 0, max: 100, step: 1, size: "small",
+                onChange: view.Handler((ev) => {
+                  if (ev && typeof ev.numberValue === "number") setVolume(ev.numberValue / 100)
+                }),
+              }),
             ]),
           ]),
           ...(S.status === "error" ? [ui.text(S.error || "playback failed", { size: 12, color: "status-danger" })] : []),
@@ -1225,7 +1169,20 @@ export default plugin.defineWindow((ctx) => {
           ? [
               ui.frame({ direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 }, [
                 ui.row({ gap: 8, align: "center", w: "full" }, [
-                  seekBarNode(view, S.scrubbing ? S.scrubPos : barPos, barDur, { key: "bar-seek", grow: 1 }),
+                  ui.slider({
+                    key: "bar-seek",
+                    grow: 1,
+                    value: S.scrubbing ? S.scrubPos : barPos,
+                    min: 0,
+                    max: Math.max(barDur, 0.001),
+                    step: 0.1,
+                    disabled: !barDur,
+                    onChange: view.Handler((ev) => {
+                      if (!ev || typeof ev.numberValue !== "number") return
+                      if (ev.committed === false) { S.scrubbing = true; S.scrubPos = ev.numberValue; fire() }
+                      else seekTo(ev.numberValue)
+                    }),
+                  }),
                   ui.text(fmt(barPos) + " / " + fmt(barDur), { size: 12, tabular: true, color: "text-weak" }),
                 ]),
                 ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
@@ -1251,7 +1208,15 @@ export default plugin.defineWindow((ctx) => {
                     tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
                     ...(S.playlist.length > 1 ? [tip(S.autoplay ? "Auto-next: on" : "Auto-next: off", ui.iconButton({ icon: "chevron-double-right", label: "Auto-next", size: "small", variant: S.autoplay ? "primary" : "ghost", pressed: S.autoplay, onPress: view.Handler(() => { S.autoplay = !S.autoplay; fire() }) }))] : []),
                     tip(S.muted ? "Unmute" : "Mute", ui.iconButton({ icon: S.muted ? "volume-off" : "volume-on", label: S.muted ? "Unmute" : "Mute", size: "small", variant: "ghost", pressed: S.muted, onPress: view.Handler(() => toggleMute()) })),
-                    volumeBarNode(view, { key: "bar-volume", w: 90 }),
+                    ui.slider({
+                      key: "bar-volume", w: 90,
+                      value: Math.round((S.muted ? 0 : S.volume) * 100),
+                      min: 0, max: 100, step: 1, size: "small",
+                      onChange: view.Handler((ev) => {
+                        if (ev && typeof ev.numberValue !== "number") return
+                        setVolume(ev.numberValue / 100)
+                      }),
+                    }),
                   ]),
                 ]),
                 ...(S.status === "error" ? [ui.text(S.error || "playback failed", { size: 12, color: "status-danger" })] : []),
