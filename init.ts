@@ -856,13 +856,7 @@ export default plugin.defineWindow((ctx) => {
             }),
           }),
         ])
-        if (!items.length) {
-          return ui.col({ gap: 8, pad: 12, w: "full" }, [
-            header,
-            ui.text(libLoading ? "Scanning workspace…" : "No audio files found in this workspace.", { size: 12, color: "text-weak" }),
-          ])
-        }
-        const rows = items.map((item, i) => {
+        const rowFor = (item, i, list, assignPlaylist) => {
           const current = item.src === S.src
           const d = durations.get(item.src) || 0
           const glyph = current && S.status === "playing"
@@ -875,10 +869,10 @@ export default plugin.defineWindow((ctx) => {
               direction: "row", align: "center", justify: "between", w: "full", radius: 6, px: 8, py: 8,
               hover: "surface-2", press: "surface-2", selected: current,
               onPress: view.Handler(() => {
-                S.playlist = items
+                if (assignPlaylist) { S.playlist = list; S.index = i }
                 if (current && S.status === "playing") pause()
                 else if (current && S.status === "paused") resume()
-                else { S.index = i; startTrack(item.src, item.label, 0, false) }
+                else startTrack(item.src, item.label, 0, false)
               }),
             },
             [
@@ -908,22 +902,46 @@ export default plugin.defineWindow((ctx) => {
                     onPress: view.Handler(() => openInFinder(item)),
                   }),
                 ),
-                tip(
-                  "Delete",
-                  ui.iconButton({
-                    icon: "trash",
-                    label: "Delete",
-                    size: "small",
-                    variant: "ghost-muted",
-                    onPress: view.Handler(() => { void deleteLibraryItem(item, items) }),
-                  }),
-                ),
+                ...(assignPlaylist
+                  ? [tip(
+                      "Delete",
+                      ui.iconButton({
+                        icon: "trash",
+                        label: "Delete",
+                        size: "small",
+                        variant: "ghost-muted",
+                        onPress: view.Handler(() => { void deleteLibraryItem(item, list) }),
+                      }),
+                    )]
+                  : []),
               ]),
             ],
           )
-        })
+        }
+        const rows = items.map((item, i) => rowFor(item, i, items, true))
+        // Current song not in this workspace's file list (e.g. played from
+        // another folder): pin it separately on top, with its Finder button
+        // pointing at its real location.
+        const pinnedItem =
+          S.src && !items.some((it) => it.src === S.src)
+            ? { label: (metaBySrc.get(S.src) && metaBySrc.get(S.src).label) || S.label || basename(S.src), src: S.src }
+            : null
+        const pinnedSection = pinnedItem
+          ? [
+              ui.text("NOW PLAYING", { size: 11, weight: "semibold", color: "text-weak", tracking: 1 }),
+              rowFor(pinnedItem, 0, [pinnedItem], false),
+            ]
+          : []
+        if (!items.length) {
+          return ui.col({ gap: 8, pad: 12, w: "full", h: "full" }, [
+            header,
+            ...pinnedSection,
+            ui.text(libLoading ? "Scanning workspace…" : "No audio files found in this workspace.", { size: 12, color: "text-weak" }),
+          ])
+        }
         return ui.col({ gap: 6, pad: 10, w: "full", h: "full" }, [
           header,
+          ...pinnedSection,
           ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, rows),
         ])
       })
