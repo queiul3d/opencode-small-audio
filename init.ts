@@ -391,9 +391,24 @@ export default plugin.defineWindow((ctx) => {
         // mixing it in broke seeking once FLAC headers had a real duration.
         S.position = clockPos()
         const sec = Math.floor(S.scrubbing ? S.scrubPos : S.position)
-        if (sec !== lastSec) { lastSec = sec; fire() }
+        if (sec !== lastSec) {
+          lastSec = sec
+          fire()
+          if (sec % 10 === 0) {
+            let host = "n/a"
+            try { const hp = Audio.Position(); if (hp) host = `${(hp.time || 0).toFixed(1)}/${(hp.duration || 0).toFixed(1)}` } catch (err) {}
+            dbg(`tick pos=${S.position.toFixed(1)} dur=${S.duration} status=${S.status} hostPos=${host} loop=${S.loop} autoplay=${S.autoplay} idx=${S.index}/${S.playlist.length}`)
+          }
+        }
       }
     })
+  }
+
+  function dbg(msg) {
+    try {
+      const line = new Date().toISOString().slice(11, 23) + " " + msg + "\n"
+      Process.RunAsync({ program: "tee", args: ["-a", "/tmp/small-audio-debug.log"], stdin: line, timeout: 10 }).catch(() => {})
+    } catch (err) {}
   }
 
   async function runProcess(program, args, timeout, asBytes) {
@@ -477,7 +492,12 @@ export default plugin.defineWindow((ctx) => {
       if (offset > 0) args.push("-ss", String(offset))
       args.push("-i", src, "-c:a", "flac", "-f", "flac", tmp)
       await runProcess("ffmpeg", args, 180)
-      return await fullBytes(tmp)
+      const out = await fullBytes(tmp)
+      dbg(`flacViaTempFile ok src=${basename(src)} offset=${offset} bytes=${out ? out.length : 0} tmp=${tmp}`)
+      return out
+    } catch (err) {
+      dbg(`flacViaTempFile FAILED src=${basename(src)} offset=${offset}: ${err}`)
+      throw err
     } finally {
       try { await runProcess("rm", ["-f", tmp], 10) } catch (err) {}
     }
@@ -534,13 +554,17 @@ export default plugin.defineWindow((ctx) => {
         } else {
           let bytes = null
           try {
+            const unk = offset === 0 ? await flacUnknownLength(src) : false
+            dbg(`startTrack src=${basename(src)} offset=${offset} flacUnknownLength=${unk} hasNativeSeek=${hasNativeSeek}`)
             bytes =
               offset > 0 || !HOST_BYTES[extOf(src)]
                 ? await sliceBytes(src, offset)
-                : (await flacUnknownLength(src))
+                : unk
                   ? await flacViaTempFile(src, 0)
                   : await fullBytes(src)
+            dbg(`bytes ready src=${basename(src)} len=${bytes ? bytes.length : 0}`)
           } catch (err) {
+            dbg(`read failed src=${basename(src)}: ${err}`)
             ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
           }
           if (myGen !== S.gen) return
@@ -569,6 +593,7 @@ export default plugin.defineWindow((ctx) => {
         S.status = "error"; S.error = String(err); fire()
         return
       }
+      dbg(`PlayBytesAsync resolved src=${basename(S.src)} completed=${completed} genOk=${myGen === S.gen} status=${S.status} dur=${S.duration}`)
       if (myGen !== S.gen) return
       if (S.status !== "playing" && S.status !== "paused") return
       if (S.duration) S.position = S.duration
