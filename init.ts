@@ -671,20 +671,9 @@ export default plugin.defineWindow((ctx) => {
     if (!S.src || !S.duration) return
     const t = Math.max(0, Math.min(S.duration - 0.05, sec))
     S.scrubbing = false
-    // Fast path: native seek, but only when Position() proves it works.
-    if (hasNativeSeek && (S.status === "playing" || S.status === "paused")) {
-      let p = null
-      try { p = Audio.Position() } catch (err) { p = null }
-      if (p && p.duration) {
-        S.duration = p.duration
-        try {
-          Audio.Seek(t)
-          S.offset = t; S.position = t; S.segStart = Date.now(); S.seekAt = Date.now(); lastSec = Math.floor(t)
-          fire()
-          return
-        } catch (err) { /* fall through to slice seek */ }
-      }
-    }
+    // Always seek by restarting from an ffmpeg slice. The host's native
+    // Audio.Seek() (rune Player.seek) stops playback on these FLACs in
+    // practice, so it is not used even when Position() exposes a duration.
     const wasPaused = S.status === "paused" || S.status === "stopped" || S.status === "ended" || S.status === "idle"
     startTrack(S.src, S.label, t, wasPaused)
   }
