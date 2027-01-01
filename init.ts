@@ -108,7 +108,14 @@ function parse(code) {
     items.push(cur)
   }
   for (const it of items) {
-    const lyr = (it.lyricsLines || []).join("\n").trim()
+    // Some lyrics arrive with literal "\n" escapes instead of real line
+    // breaks; turn those into newlines so they don't show as text markers.
+    const lyr = (it.lyricsLines || [])
+      .join("\n")
+      .replace(/\\r\\n/g, "\n")
+      .replace(/\\n/g, "\n")
+      .replace(/\r\n?/g, "\n")
+      .trim()
     it.lyrics = lyr || null
     delete it.lyricsLines
   }
