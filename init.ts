@@ -318,6 +318,10 @@ export default plugin.defineWindow((ctx) => {
       { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" },
     ]
     if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
+    // Small round thumb at the progress point (kept inside the track ends).
+    const thumbR = 26
+    const thumbX = Math.max(thumbR, Math.min(W - thumbR, frac * W))
+    if (!disabled) shapes.push({ kind: "circle", center: [thumbX, H / 2], radius: thumbR, fill: o.thumb || "accent" })
     const slider = ui.slider({
       key: "seek-slider",
       w: "full",
