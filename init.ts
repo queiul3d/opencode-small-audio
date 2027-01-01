@@ -312,12 +312,14 @@ export default plugin.defineWindow((ctx) => {
     const W = 1000, H = 100, barH = 22, y = (H - barH) / 2
     const disabled = !dur || !S.src
     const frac = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0
-    const fillW = frac <= 0 ? 0 : Math.max(barH, frac * W)
+    // Fill grows strictly proportionally from 0 (no minimum pill that would
+    // look already-advanced right at the start of a song).
+    const fillW = frac * W
     const shapes = [
       { kind: "rect", rect: [0, 0, W, H], fill: o.bg || "surface-1" },
       { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" },
     ]
-    if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
+    if (fillW > 0.5) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: Math.min(barH / 2, fillW / 2), fill: "accent" })
     const slider = ui.slider({
       key: "seek-slider",
       w: "full",
