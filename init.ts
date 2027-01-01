@@ -148,6 +148,7 @@ export default plugin.defineWindow((ctx) => {
     position: 0,      // seconds, for the current clip segment
     offset: 0,        // segment start within the full track
     segStart: 0,      // Date.now() when the segment started/resumed
+    seekAt: 0,        // Date.now() of last native seek (ignore stale host time briefly)
     duration: 0,      // full-track duration, probed
     scrubbing: false,
     scrubPos: 0,
@@ -317,17 +318,17 @@ export default plugin.defineWindow((ctx) => {
   if (typeof task !== "undefined" && task && typeof task.spawn === "function" && typeof task.wait === "function") {
     task.spawn(async () => {
       for (;;) {
-        try { await task.wait(0.25) } catch (err) { break }
+        try { await task.wait(0.1) } catch (err) { break }
         // Detect attachments the user removed manually from the composer:
         // empty composer clears all; otherwise probe the file attachment
-        // id every ~2s (UpdateAttachment returns false once it's gone).
+        // id every ~25 ticks (UpdateAttachment returns false once it's gone).
         if (attachedBySrc.size) {
           attPoll++
           let cleared = false
           try {
             if (ComposerSvc.IsEmpty()) { attachedBySrc.clear(); cleared = true }
           } catch (err) {}
-          if (!cleared && attPoll % 8 === 0) {
+          if (!cleared && attPoll % 25 === 0) {
             for (const pair of Array.from(attachedBySrc.entries())) {
               const src = pair[0]
               const entry = pair[1]
@@ -341,22 +342,27 @@ export default plugin.defineWindow((ctx) => {
           if (cleared) { attachedVersion++; fire() }
         }
         if (S.status !== "playing") { lastSec = -1; continue }
+        // Smooth clock: advance from Date.now() and only correct against the
+        // host's Audio.Position() when it drifts >1.2s. Resetting the clock
+        // every tick to the host's coarse time made the bar jump backwards.
         if (hasNativeSeek) {
           let p = null
           try { p = Audio.Position() } catch (err) { p = null }
-          if (p && p.duration) {
-            S.duration = p.duration
-            S.position = p.time || 0
-            S.offset = S.position
-            S.segStart = Date.now()
-          } else {
-            S.position = clockPos()
+          if (p && p.duration) S.duration = p.duration
+          if (p && typeof p.time === "number" && Date.now() - (S.seekAt || 0) > 1200) {
+            const ours = clockPos()
+            const drift = p.time - ours
+            if (Math.abs(drift) > 1.2) {
+              S.offset = p.time
+              S.segStart = Date.now()
+            } else {
+              // Gently absorb sub-second drift without visible steps.
+              S.offset += drift * 0.05
+            }
           }
-        } else {
-          S.position = clockPos()
         }
-        // Fire every tick while playing so the seek bar moves smoothly
-        // (4x per second), not just when the whole second changes.
+        S.position = clockPos()
+        // Fire every tick while playing so the seek bar moves smoothly.
         fire()
       }
     })
@@ -486,6 +492,7 @@ export default plugin.defineWindow((ctx) => {
     S.position = S.offset
     S.duration = durations.get(src) || 0
     S.segStart = Date.now()
+    S.seekAt = 0
     S.scrubbing = false
     lastSec = -1
     probeDuration(src)
@@ -594,7 +601,7 @@ export default plugin.defineWindow((ctx) => {
         S.duration = p.duration
         try {
           Audio.Seek(t)
-          S.offset = t; S.position = t; S.segStart = Date.now(); lastSec = Math.floor(t)
+          S.offset = t; S.position = t; S.segStart = Date.now(); S.seekAt = Date.now(); lastSec = Math.floor(t)
           fire()
           return
         } catch (err) { /* fall through to slice seek */ }
