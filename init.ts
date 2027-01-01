@@ -950,7 +950,7 @@ export default plugin.defineWindow((ctx) => {
                 icon: "refresh",
                 label: "Refresh",
                 size: "small",
-                variant: "ghost",
+                variant: "ghost-muted",
                 disabled: libLoading || !dir,
                 onPress: view.Handler(() => {
                   libDir = null
