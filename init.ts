@@ -355,8 +355,9 @@ export default plugin.defineWindow((ctx) => {
         } else {
           S.position = clockPos()
         }
-        const sec = Math.floor(S.scrubbing ? S.scrubPos : S.position)
-        if (sec !== lastSec) { lastSec = sec; fire() }
+        // Fire every tick while playing so the seek bar moves smoothly
+        // (4x per second), not just when the whole second changes.
+        fire()
       }
     })
   }
@@ -808,7 +809,7 @@ export default plugin.defineWindow((ctx) => {
     const dur = S.duration || durations.get(S.src) || 0
     const flashing = !!(S.flashSrc && Date.now() < S.flashUntil)
     const memoKey = [
-      changed.Version(), S.status, S.src, Math.floor(pos), Math.floor(dur),
+      changed.Version(), S.status, S.src, pos.toFixed(2), Math.floor(dur),
       Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0,
       flashing ? "flash:" + S.flashSrc + ":" + S.flashTick : "",
       "fav" + favStore.Version(), "att" + attachedVersion,
@@ -910,7 +911,7 @@ export default plugin.defineWindow((ctx) => {
             value: pos,
             min: 0,
             max: Math.max(dur, 0.001),
-            step: 1,
+            step: 0.1,
             disabled: !dur || !S.src,
             onChange: view.Handler((ev) => {
               if (!ev || typeof ev.numberValue !== "number") return
@@ -1040,7 +1041,7 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", Math.floor(S.status === "playing" ? clockPos() : S.position), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", (S.status === "playing" ? clockPos() : S.position).toFixed(2), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
@@ -1178,7 +1179,7 @@ export default plugin.defineWindow((ctx) => {
                     value: S.scrubbing ? S.scrubPos : barPos,
                     min: 0,
                     max: Math.max(barDur, 0.001),
-                    step: 1,
+                    step: 0.1,
                     disabled: !barDur,
                     onChange: view.Handler((ev) => {
                       if (!ev || typeof ev.numberValue !== "number") return
