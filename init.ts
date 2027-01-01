@@ -903,16 +903,20 @@ export default plugin.defineWindow((ctx) => {
                 onPress: view.Handler(() => { libFavOnly = !libFavOnly; fire() }),
               }),
             ),
-            ui.button({
-              text: libLoading ? "Scanning…" : "Refresh",
-              size: "small",
-              variant: "ghost",
-              disabled: libLoading || !dir,
-              onPress: view.Handler(() => {
-                libDir = null
-                ensureLibrary(dir)
+            tip(
+              libLoading ? "Scanning…" : "Refresh",
+              ui.iconButton({
+                icon: "refresh",
+                label: "Refresh",
+                size: "small",
+                variant: "ghost",
+                disabled: libLoading || !dir,
+                onPress: view.Handler(() => {
+                  libDir = null
+                  ensureLibrary(dir)
+                }),
               }),
-            }),
+            ),
           ]),
         ])
         const rowFor = (item, i, list, assignPlaylist) => {
