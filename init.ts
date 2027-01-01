@@ -318,10 +318,6 @@ export default plugin.defineWindow((ctx) => {
       { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" },
     ]
     if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
-    // Small round thumb at the progress point (kept inside the track ends).
-    const thumbR = 26
-    const thumbX = Math.max(thumbR, Math.min(W - thumbR, frac * W))
-    if (!disabled) shapes.push({ kind: "circle", center: [thumbX, H / 2], radius: thumbR, fill: o.thumb || "accent" })
     const slider = ui.slider({
       key: "seek-slider",
       w: "full",
@@ -346,10 +342,29 @@ export default plugin.defineWindow((ctx) => {
       viewBox: [W, H],
       shapes,
     })
+    // Thumb: its own fixed 10x10 canvas (a true circle — a circle drawn in
+    // the wide bar's viewBox got stretched into a wide oval). Positioned
+    // over the bar with proportional grow spacers.
+    const thumb = ui.canvas({
+      w: 10,
+      h: 10,
+      viewBox: [10, 10],
+      shapes: [{ kind: "circle", center: [5, 5], radius: 4.5, fill: o.thumb || "accent" }],
+    })
+    const thumbLayer = ui.frame(
+      { pin: { left: 0, top: 0, right: 0, bottom: 0 }, direction: "row", align: "center", w: "full", h: "full" },
+      disabled
+        ? []
+        : [
+            ui.box({ grow: Math.max(0.0001, frac), h: 1 }, []),
+            thumb,
+            ui.box({ grow: Math.max(0.0001, 1 - frac), h: 1 }, []),
+          ],
+    )
     const props = { w: "full" }
     if (o.key) props.key = o.key
     if (o.grow !== undefined) props.grow = o.grow
-    return ui.box(props, [slider, overlay])
+    return ui.box(props, [slider, overlay, thumbLayer])
   }
 
   function clockPos() {
