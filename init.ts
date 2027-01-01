@@ -355,7 +355,7 @@ export default plugin.defineWindow((ctx) => {
         w: 10,
         h: 10,
         viewBox: [10, 10],
-        shapes: [{ kind: "circle", center: [5, 5], radius: 4.5, fill: o.thumb || "accent" }],
+        shapes: [{ kind: "circle", center: [5, 5], radius: 4.5, fill: o.thumb || ui.hex("#FFFFFF") }],
       }),
     ])
     const thumbLayer = ui.frame(
