@@ -303,6 +303,59 @@ export default plugin.defineWindow((ctx) => {
     else void fn()
   }
 
+  // Thumb-less song progress bar: a canvas drawing only track + accent fill.
+  // Pointer down/move deliberately do NOT fire() — a re-render mid-gesture
+  // would replace the canvas node and the pointer-up (the seek commit) would
+  // be lost. The ticker watchdog commits the last scrub position if the up
+  // event never arrives.
+  let seekDrag = false
+  let seekAt = 0
+  function seekBarNode(view, pos, dur, extra) {
+    const o = extra || {}
+    const W = 1000, H = 16, barH = 4, y = (H - barH) / 2
+    const disabled = !dur || !S.src
+    const frac = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0
+    const fillW = frac <= 0 ? 0 : Math.max(barH, frac * W)
+    const shapes = [{ kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" }]
+    if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
+    const nxOf = (ev) => (ev && typeof ev.nx === "number") ? Math.max(0, Math.min(1, ev.nx)) : null
+    const props = {
+      key: o.key || "seekbar",
+      h: H,
+      viewBox: [W, H],
+      label: "Seek",
+      cursor: disabled ? "default" : "pointer",
+      shapes,
+      onPointerDown: view.Handler((ev) => {
+        if (disabled) return
+        const f = nxOf(ev)
+        if (f === null) return
+        seekDrag = true
+        seekAt = Date.now()
+        S.scrubbing = true
+        S.scrubPos = f * dur
+      }),
+      onPointerMove: view.Handler((ev) => {
+        if (disabled || !seekDrag) return
+        const f = nxOf(ev)
+        if (f === null) return
+        seekAt = Date.now()
+        S.scrubPos = f * dur
+      }),
+      onPointerUp: view.Handler((ev) => {
+        if (disabled || !seekDrag) return
+        const f = nxOf(ev)
+        if (f !== null) S.scrubPos = f * dur
+        seekDrag = false
+        seekAt = 0
+        seekTo(S.scrubPos)
+      }),
+    }
+    if (o.grow !== undefined) props.grow = o.grow
+    else props.w = "full"
+    return ui.canvas(props)
+  }
+
   function clockPos() {
     if (S.status === "playing") {
       const p = S.offset + (Date.now() - S.segStart) / 1000
@@ -340,6 +393,14 @@ export default plugin.defineWindow((ctx) => {
           }
           if (cleared) { attachedVersion++; fire() }
         }
+        // Watchdog: if a seek-bar drag never delivered pointer-up (e.g.
+        // pointer released outside), commit the last scrub position.
+        if (seekDrag && Date.now() - seekAt > 1200) {
+          seekDrag = false
+          if (S.scrubPos > 0) seekTo(S.scrubPos)
+          continue
+        }
+        if (seekDrag) continue // no redraws while dragging the seek bar
         if (S.status !== "playing") { lastSec = -1; continue }
         // Own clock only. Audio.Position().time is relative to the current
         // clip (a slice restarts at 0), and its duration would overwrite the
@@ -880,22 +941,7 @@ export default plugin.defineWindow((ctx) => {
             ),
           ]),
           ui.col({ gap: 2 }, trackRows),
-          ui.slider({
-            key: "seek",
-            value: pos,
-            min: 0,
-            max: Math.max(dur, 0.001),
-            step: 1,
-            disabled: !dur || !S.src,
-            onChange: view.Handler((ev) => {
-              if (!ev || typeof ev.numberValue !== "number") return
-              if (ev.committed === false) {
-                S.scrubbing = true; S.scrubPos = ev.numberValue; fire()
-              } else {
-                seekTo(ev.numberValue)
-              }
-            }),
-          }),
+          seekBarNode(view, pos, dur, { key: "seek" }),
           ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
             ui.row({ gap: 8, align: "center" }, [
               ui.text(fmt(pos) + " / " + fmt(dur), { size: 12, color: "text-weak" }),
@@ -1147,20 +1193,7 @@ export default plugin.defineWindow((ctx) => {
           ? [
               ui.frame({ direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 }, [
                 ui.row({ gap: 8, align: "center", w: "full" }, [
-                  ui.slider({
-                    key: "bar-seek",
-                    grow: 1,
-                    value: S.scrubbing ? S.scrubPos : barPos,
-                    min: 0,
-                    max: Math.max(barDur, 0.001),
-                    step: 1,
-                    disabled: !barDur,
-                    onChange: view.Handler((ev) => {
-                      if (!ev || typeof ev.numberValue !== "number") return
-                      if (ev.committed === false) { S.scrubbing = true; S.scrubPos = ev.numberValue; fire() }
-                      else seekTo(ev.numberValue)
-                    }),
-                  }),
+                  seekBarNode(view, S.scrubbing ? S.scrubPos : barPos, barDur, { key: "bar-seek", grow: 1 }),
                   ui.text(fmt(barPos) + " / " + fmt(barDur), { size: 12, tabular: true, color: "text-weak" }),
                 ]),
                 ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
