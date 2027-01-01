@@ -209,16 +209,38 @@ export default plugin.defineWindow((ctx) => {
   }
   try { favStore.Changed.Connect(() => fire()) } catch (err) {}
 
-  // Attach a song file to the active composer (chat draft) as a file card.
+  // Attachments currently in the composer: src -> {fileId, noteId}.
+  // The attach button highlights while attached; clicking again detaches.
+  // Cleared on submit (attachments are sent with the prompt).
+  const attachedBySrc = new Map()
+  let attachedVersion = 0
+  try {
+    ComposerSvc.Submitted.Connect(() => {
+      if (attachedBySrc.size) { attachedBySrc.clear(); attachedVersion++; fire() }
+    })
+  } catch (err) {}
+
+  // Attach a song file (+ info note) to the active composer (chat draft).
   function attachButton(view, item) {
+    const attached = attachedBySrc.has(item.src)
     return tip(
-      "Attach to chat",
+      attached ? "Remove attachment from chat" : "Attach to chat",
       ui.iconButton({
         icon: "attach",
-        label: "Attach to chat",
+        label: attached ? "Remove attachment from chat" : "Attach to chat",
         size: "small",
-        variant: "ghost-muted",
+        variant: attached ? "primary" : "ghost-muted",
+        pressed: attached,
         onPress: view.Handler(() => {
+          const existing = attachedBySrc.get(item.src)
+          if (existing) {
+            try { if (existing.fileId) ComposerSvc.DetachAttachment(existing.fileId) } catch (err) {}
+            try { if (existing.noteId) ComposerSvc.DetachAttachment(existing.noteId) } catch (err) {}
+            attachedBySrc.delete(item.src)
+            attachedVersion++
+            fire()
+            return
+          }
           const meta = Object.assign({}, metaBySrc.get(item.src) || {}, item)
           const d = durations.get(item.src) || 0
           const fields = [
@@ -244,9 +266,15 @@ export default plugin.defineWindow((ctx) => {
             id = ComposerSvc.AttachFile({ path: item.src, preview, comment: summary || undefined })
           } catch (err) { ConsoleSvc.Error("small-audio: attach threw: " + String(err)) }
           if (!id) ConsoleSvc.Error("small-audio: attach to chat failed for " + item.src)
+          let noteId = null
           try {
-            ComposerSvc.AttachNote({ title: "Song info — " + (meta.label || basename(item.src)), text: infoText })
+            noteId = ComposerSvc.AttachNote({ title: "Song info — " + (meta.label || basename(item.src)), text: infoText })
           } catch (err) { ConsoleSvc.Error("small-audio: attach note threw: " + String(err)) }
+          if (id || noteId) {
+            attachedBySrc.set(item.src, { fileId: id, noteId })
+            attachedVersion++
+            fire()
+          }
           try { ComposerSvc.Focus() } catch (err) {}
         }),
       }),
@@ -715,7 +743,7 @@ export default plugin.defineWindow((ctx) => {
       changed.Version(), S.status, S.src, Math.floor(pos), Math.floor(dur),
       Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0,
       flashing ? "flash:" + S.flashSrc + ":" + S.flashTick : "",
-      "fav" + favStore.Version(),
+      "fav" + favStore.Version(), "att" + attachedVersion,
       items.map((i) => i.src + ":" + Math.floor(durations.get(i.src) || 0)).join(","),
     ].join("|")
 
@@ -944,7 +972,7 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", Math.floor(S.status === "playing" ? clockPos() : S.position), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", Math.floor(S.status === "playing" ? clockPos() : S.position), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
