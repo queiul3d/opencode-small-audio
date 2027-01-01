@@ -148,7 +148,6 @@ export default plugin.defineWindow((ctx) => {
     position: 0,      // seconds, for the current clip segment
     offset: 0,        // segment start within the full track
     segStart: 0,      // Date.now() when the segment started/resumed
-    seekAt: 0,        // Date.now() of last native seek (ignore stale host time briefly)
     duration: 0,      // full-track duration, probed
     scrubbing: false,
     scrubPos: 0,
@@ -318,17 +317,17 @@ export default plugin.defineWindow((ctx) => {
   if (typeof task !== "undefined" && task && typeof task.spawn === "function" && typeof task.wait === "function") {
     task.spawn(async () => {
       for (;;) {
-        try { await task.wait(0.1) } catch (err) { break }
+        try { await task.wait(0.25) } catch (err) { break }
         // Detect attachments the user removed manually from the composer:
         // empty composer clears all; otherwise probe the file attachment
-        // id every ~25 ticks (UpdateAttachment returns false once it's gone).
+        // id every ~2s (UpdateAttachment returns false once it's gone).
         if (attachedBySrc.size) {
           attPoll++
           let cleared = false
           try {
             if (ComposerSvc.IsEmpty()) { attachedBySrc.clear(); cleared = true }
           } catch (err) {}
-          if (!cleared && attPoll % 25 === 0) {
+          if (!cleared && attPoll % 8 === 0) {
             for (const pair of Array.from(attachedBySrc.entries())) {
               const src = pair[0]
               const entry = pair[1]
@@ -342,28 +341,22 @@ export default plugin.defineWindow((ctx) => {
           if (cleared) { attachedVersion++; fire() }
         }
         if (S.status !== "playing") { lastSec = -1; continue }
-        // Smooth clock: advance from Date.now() and only correct against the
-        // host's Audio.Position() when it drifts >1.2s. Resetting the clock
-        // every tick to the host's coarse time made the bar jump backwards.
         if (hasNativeSeek) {
           let p = null
           try { p = Audio.Position() } catch (err) { p = null }
-          if (p && p.duration) S.duration = p.duration
-          if (p && typeof p.time === "number" && Date.now() - (S.seekAt || 0) > 1200) {
-            const ours = clockPos()
-            const drift = p.time - ours
-            if (Math.abs(drift) > 1.2) {
-              S.offset = p.time
-              S.segStart = Date.now()
-            } else {
-              // Gently absorb sub-second drift without visible steps.
-              S.offset += drift * 0.05
-            }
+          if (p && p.duration) {
+            S.duration = p.duration
+            S.position = p.time || 0
+            S.offset = S.position
+            S.segStart = Date.now()
+          } else {
+            S.position = clockPos()
           }
+        } else {
+          S.position = clockPos()
         }
-        S.position = clockPos()
-        // Fire every tick while playing so the seek bar moves smoothly.
-        fire()
+        const sec = Math.floor(S.scrubbing ? S.scrubPos : S.position)
+        if (sec !== lastSec) { lastSec = sec; fire() }
       }
     })
   }
@@ -413,52 +406,9 @@ export default plugin.defineWindow((ctx) => {
     return out.stdoutBytes
   }
 
-  // ACE-generated FLACs (and ffmpeg pipe output) carry total_samples = 0 in
-  // STREAMINFO ("length unknown"). The host clip player stops early on such
-  // streams (~2 min into a 3 min song) and cannot report a duration. FFmpeg
-  // writing to a real (seekable) file back-patches STREAMINFO with the true
-  // sample count, so we re-encode to a temp FLAC file and read it back.
-  async function tempFile() {
-    const out = await runProcess("mktemp", ["small-audio.XXXXXX"], 10)
-    return String(out.stdout || "").trim()
-  }
-
-  async function flacUnknownLength(src) {
-    if (extOf(src) !== "flac") return false
-    try {
-      const out = await runProcess("head", ["-c", "42", src], 10, true)
-      const b = out.stdoutBytes
-      if (!b || b.length < 42) return false
-      if (b[0] !== 0x66 || b[1] !== 0x4c || b[2] !== 0x61 || b[3] !== 0x43) return false // "fLaC"
-      const hi = b[21] & 0x0f // last 36 bits of STREAMINFO = total samples
-      const lo = ((b[22] << 24) | (b[23] << 16) | (b[24] << 8) | b[25]) >>> 0
-      return hi === 0 && lo === 0
-    } catch (err) {
-      return false
-    }
-  }
-
-  // Encode (optionally from `offset`) to a seekable temp FLAC so the header
-  // carries a real sample count, then return its bytes. Used for slices and
-  // for unknown-length source FLACs.
-  async function flacViaTempFile(src, offset) {
-    const tmp = await tempFile()
-    if (!tmp) throw new Error("mktemp failed")
-    try {
-      const args = ["-y", "-v", "error"]
-      if (offset > 0) args.push("-ss", String(offset))
-      args.push("-i", src, "-c:a", "flac", "-f", "flac", tmp)
-      await runProcess("ffmpeg", args, 180)
-      return await fullBytes(tmp)
-    } finally {
-      try { await runProcess("rm", ["-f", tmp], 10) } catch (err) {}
-    }
-  }
-
   async function sliceBytes(src, offset) {
-    // Piped FLAC has an unknown-length header too, so always use the temp
-    // file path (a slice started at 0:30 of a 3-min song is still >2 min).
-    return flacViaTempFile(src, offset)
+    const out = await runProcess("ffmpeg", ["-v", "error", "-ss", String(offset), "-i", src, "-f", "flac", "-"], 120, true)
+    return out.stdoutBytes
   }
 
   function playAt(index, playlist) {
@@ -492,7 +442,6 @@ export default plugin.defineWindow((ctx) => {
     S.position = S.offset
     S.duration = durations.get(src) || 0
     S.segStart = Date.now()
-    S.seekAt = 0
     S.scrubbing = false
     lastSec = -1
     probeDuration(src)
@@ -512,9 +461,7 @@ export default plugin.defineWindow((ctx) => {
             bytes =
               offset > 0 || !HOST_BYTES[extOf(src)]
                 ? await sliceBytes(src, offset)
-                : (await flacUnknownLength(src))
-                  ? await flacViaTempFile(src, 0)
-                  : await fullBytes(src)
+                : await fullBytes(src)
           } catch (err) {
             ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
           }
@@ -593,9 +540,20 @@ export default plugin.defineWindow((ctx) => {
     if (!S.src || !S.duration) return
     const t = Math.max(0, Math.min(S.duration - 0.05, sec))
     S.scrubbing = false
-    // Always seek by restarting from an ffmpeg slice. The host's native
-    // Audio.Seek() (rune Player.seek) stops playback on these FLACs in
-    // practice, so it is not used even when Position() exposes a duration.
+    // Fast path: native seek, but only when Position() proves it works.
+    if (hasNativeSeek && (S.status === "playing" || S.status === "paused")) {
+      let p = null
+      try { p = Audio.Position() } catch (err) { p = null }
+      if (p && p.duration) {
+        S.duration = p.duration
+        try {
+          Audio.Seek(t)
+          S.offset = t; S.position = t; S.segStart = Date.now(); lastSec = Math.floor(t)
+          fire()
+          return
+        } catch (err) { /* fall through to slice seek */ }
+      }
+    }
     const wasPaused = S.status === "paused" || S.status === "stopped" || S.status === "ended" || S.status === "idle"
     startTrack(S.src, S.label, t, wasPaused)
   }
@@ -805,7 +763,7 @@ export default plugin.defineWindow((ctx) => {
     const dur = S.duration || durations.get(S.src) || 0
     const flashing = !!(S.flashSrc && Date.now() < S.flashUntil)
     const memoKey = [
-      changed.Version(), S.status, S.src, pos.toFixed(2), Math.floor(dur),
+      changed.Version(), S.status, S.src, Math.floor(pos), Math.floor(dur),
       Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0,
       flashing ? "flash:" + S.flashSrc + ":" + S.flashTick : "",
       "fav" + favStore.Version(), "att" + attachedVersion,
@@ -907,7 +865,7 @@ export default plugin.defineWindow((ctx) => {
             value: pos,
             min: 0,
             max: Math.max(dur, 0.001),
-            step: 0.1,
+            step: 1,
             disabled: !dur || !S.src,
             onChange: view.Handler((ev) => {
               if (!ev || typeof ev.numberValue !== "number") return
@@ -1037,7 +995,7 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", (S.scrubbing ? S.scrubPos : S.status === "playing" ? clockPos() : S.position).toFixed(2), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", Math.floor(S.status === "playing" ? clockPos() : S.position), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
@@ -1175,7 +1133,7 @@ export default plugin.defineWindow((ctx) => {
                     value: S.scrubbing ? S.scrubPos : barPos,
                     min: 0,
                     max: Math.max(barDur, 0.001),
-                    step: 0.1,
+                    step: 1,
                     disabled: !barDur,
                     onChange: view.Handler((ev) => {
                       if (!ev || typeof ev.numberValue !== "number") return
