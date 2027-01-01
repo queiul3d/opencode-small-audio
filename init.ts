@@ -219,13 +219,35 @@ export default plugin.defineWindow((ctx) => {
         size: "small",
         variant: "ghost-muted",
         onPress: view.Handler(() => {
+          const meta = Object.assign({}, metaBySrc.get(item.src) || {}, item)
+          const d = durations.get(item.src) || 0
+          const fields = [
+            ["Artist", meta.artist], ["Album", meta.album], ["Genre", meta.genre],
+            ["Mood", meta.mood], ["Year", meta.year], ["BPM", meta.bpm], ["Key", meta.key],
+          ].filter((f) => f[1])
+          const summary = fields.slice(0, 3).map((f) => f[1]).join(" · ")
+          const infoText = [
+            "Song: " + (meta.label || basename(item.src)),
+            ...fields.map((f) => f[0] + ": " + f[1]),
+            ...(d ? ["Duration: " + fmt(d)] : []),
+            ...(meta.notes ? ["Notes: " + meta.notes] : []),
+            "File: " + item.src,
+            "",
+            "Lyrics:",
+            meta.lyrics || "(no lyrics provided)",
+          ].join("\n")
+          const preview = meta.lyrics
+            ? meta.lyrics.split(/\n/).filter(Boolean).slice(0, 2).join(" ")
+            : summary || meta.label || basename(item.src)
           let id = null
-          try { id = ComposerSvc.AttachFile({ path: item.src }) } catch (err) { ConsoleSvc.Error("small-audio: attach threw: " + String(err)) }
-          if (id) {
-            try { ComposerSvc.Focus() } catch (err) {}
-          } else {
-            ConsoleSvc.Error("small-audio: attach to chat failed for " + item.src)
-          }
+          try {
+            id = ComposerSvc.AttachFile({ path: item.src, preview, comment: summary || undefined })
+          } catch (err) { ConsoleSvc.Error("small-audio: attach threw: " + String(err)) }
+          if (!id) ConsoleSvc.Error("small-audio: attach to chat failed for " + item.src)
+          try {
+            ComposerSvc.AttachNote({ title: "Song info — " + (meta.label || basename(item.src)), text: infoText })
+          } catch (err) { ConsoleSvc.Error("small-audio: attach note threw: " + String(err)) }
+          try { ComposerSvc.Focus() } catch (err) {}
         }),
       }),
     )
