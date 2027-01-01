@@ -303,51 +303,6 @@ export default plugin.defineWindow((ctx) => {
     else void fn()
   }
 
-  // Thumb-less song progress bar. The real ui.slider stays in flow and
-  // handles all clicking/dragging (canvas pointer events never fired in this
-  // host); a non-interactive canvas is pinned over it, painting the card
-  // background plus the plain track + accent fill, hiding the slider's thumb.
-  function seekBarNode(view, pos, dur, extra) {
-    const o = extra || {}
-    const W = 1000, H = 100, barH = 22, y = (H - barH) / 2
-    const disabled = !dur || !S.src
-    const frac = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0
-    const fillW = frac <= 0 ? 0 : Math.max(barH, frac * W)
-    const shapes = [
-      { kind: "rect", rect: [0, 0, W, H], fill: o.bg || "surface-1" },
-      { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" },
-    ]
-    if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
-    const slider = ui.slider({
-      key: "seek-slider",
-      w: "full",
-      value: pos,
-      min: 0,
-      max: Math.max(dur, 0.001),
-      step: 0.1,
-      disabled,
-      onChange: view.Handler((ev) => {
-        if (!ev || typeof ev.numberValue !== "number") return
-        if (ev.committed === false) {
-          S.scrubbing = true; S.scrubPos = ev.numberValue; fire()
-        } else {
-          seekTo(ev.numberValue)
-        }
-      }),
-    })
-    const overlay = ui.canvas({
-      pin: { left: 0, top: 0, right: 0, bottom: 0 },
-      w: "full",
-      h: "full",
-      viewBox: [W, H],
-      shapes,
-    })
-    const props = { w: "full" }
-    if (o.key) props.key = o.key
-    if (o.grow !== undefined) props.grow = o.grow
-    return ui.box(props, [slider, overlay])
-  }
-
   function clockPos() {
     if (S.status === "playing") {
       const p = S.offset + (Date.now() - S.segStart) / 1000
@@ -925,7 +880,22 @@ export default plugin.defineWindow((ctx) => {
             ),
           ]),
           ui.col({ gap: 2 }, trackRows),
-          seekBarNode(view, pos, dur, { key: "seek" }),
+          ui.slider({
+            key: "seek",
+            value: pos,
+            min: 0,
+            max: Math.max(dur, 0.001),
+            step: 1,
+            disabled: !dur || !S.src,
+            onChange: view.Handler((ev) => {
+              if (!ev || typeof ev.numberValue !== "number") return
+              if (ev.committed === false) {
+                S.scrubbing = true; S.scrubPos = ev.numberValue; fire()
+              } else {
+                seekTo(ev.numberValue)
+              }
+            }),
+          }),
           ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
             ui.row({ gap: 8, align: "center" }, [
               ui.text(fmt(pos) + " / " + fmt(dur), { size: 12, color: "text-weak" }),
@@ -1177,7 +1147,20 @@ export default plugin.defineWindow((ctx) => {
           ? [
               ui.frame({ direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 }, [
                 ui.row({ gap: 8, align: "center", w: "full" }, [
-                  seekBarNode(view, S.scrubbing ? S.scrubPos : barPos, barDur, { key: "bar-seek", grow: 1 }),
+                  ui.slider({
+                    key: "bar-seek",
+                    grow: 1,
+                    value: S.scrubbing ? S.scrubPos : barPos,
+                    min: 0,
+                    max: Math.max(barDur, 0.001),
+                    step: 1,
+                    disabled: !barDur,
+                    onChange: view.Handler((ev) => {
+                      if (!ev || typeof ev.numberValue !== "number") return
+                      if (ev.committed === false) { S.scrubbing = true; S.scrubPos = ev.numberValue; fire() }
+                      else seekTo(ev.numberValue)
+                    }),
+                  }),
                   ui.text(fmt(barPos) + " / " + fmt(barDur), { size: 12, tabular: true, color: "text-weak" }),
                 ]),
                 ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
