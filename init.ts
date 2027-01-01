@@ -784,7 +784,7 @@ export default plugin.defineWindow((ctx) => {
             ? ui.icon("pause", { size: 12 })
             : current && S.status === "paused"
               ? ui.icon("play", { size: 12 })
-              : ui.box({ w: 14, h: 12 }, [])
+              : ui.icon("play", { size: 12, color: "text-weak" })
         // Full-width row: `selected` paints the background across the whole
         // row for the current song. Glyph pinned left, a matching spacer on
         // the right keeps the label centered as before.
@@ -1040,7 +1040,7 @@ export default plugin.defineWindow((ctx) => {
             ? ui.icon("pause", { size: 12 })
             : current && S.status === "paused"
               ? ui.icon("play", { size: 12 })
-              : ui.box({ w: 14, h: 12 }, [])
+              : ui.icon("play", { size: 12, color: "text-weak" })
           return ui.frame(
             {
               direction: "row", align: "center", justify: "between", w: "full", radius: 6, px: 8, py: 8,
