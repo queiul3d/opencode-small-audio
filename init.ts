@@ -650,7 +650,7 @@ export default plugin.defineWindow((ctx) => {
           [
             ui.row({ gap: 8, align: "center" }, [
               glyph,
-              ui.text(base, { size: 13, weight: current ? "semibold" : undefined, color: current ? undefined : "text-weak" }),
+              ui.text(base, { size: 13, weight: current ? "semibold" : undefined }),
             ]),
             ui.row({ gap: 8, align: "center" }, [
               ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
@@ -884,7 +884,7 @@ export default plugin.defineWindow((ctx) => {
             [
               ui.row({ gap: 8, align: "center" }, [
                 glyph,
-                ui.text(item.label, { size: 13, weight: current ? "semibold" : undefined, color: current ? undefined : "text-weak" }),
+                ui.text(item.label, { size: 13, weight: current ? "semibold" : undefined }),
               ]),
               ui.row({ gap: 8, align: "center" }, [
                 ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
