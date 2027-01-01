@@ -343,21 +343,26 @@ export default plugin.defineWindow((ctx) => {
       shapes,
     })
     // Thumb: its own fixed 10x10 canvas (a true circle — a circle drawn in
-    // the wide bar's viewBox got stretched into a wide oval). Positioned
-    // over the bar with proportional grow spacers.
-    const thumb = ui.canvas({
-      w: 10,
-      h: 10,
-      viewBox: [10, 10],
-      shapes: [{ kind: "circle", center: [5, 5], radius: 4.5, fill: o.thumb || "accent" }],
-    })
+    // the wide bar's viewBox got stretched into a wide oval). It occupies
+    // ZERO layout width (a 0-wide box with the 10x10 circle pinned at
+    // left:-5), so the grow spacers split the full bar width and the dot's
+    // centre lands exactly on the end of the accent fill at any fraction.
+    const thumbZero = ui.box({ w: 0, h: 10 }, [
+      ui.canvas({
+        pin: { left: -5, top: 0 },
+        w: 10,
+        h: 10,
+        viewBox: [10, 10],
+        shapes: [{ kind: "circle", center: [5, 5], radius: 4.5, fill: o.thumb || "accent" }],
+      }),
+    ])
     const thumbLayer = ui.frame(
       { pin: { left: 0, top: 0, right: 0, bottom: 0 }, direction: "row", align: "center", w: "full", h: "full" },
       disabled
         ? []
         : [
             ui.box({ grow: Math.max(0.0001, frac), h: 1 }, []),
-            thumb,
+            thumbZero,
             ui.box({ grow: Math.max(0.0001, 1 - frac), h: 1 }, []),
           ],
     )
