@@ -447,6 +447,7 @@ export default plugin.defineWindow((ctx) => {
 
   // Library sidebar state: audio files found under the workspace folder.
   let libFiles = []
+  let libFavOnly = false
   let libDir = null
   let libLoading = false
   function ensureLibrary(dir) {
@@ -880,21 +881,39 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version()].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : ""].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
-          ui.text(items.length ? "Songs · " + items.length : "Songs", { size: 13, weight: "semibold" }),
-          ui.button({
-            text: libLoading ? "Scanning…" : "Refresh",
-            size: "small",
-            variant: "ghost",
-            disabled: libLoading || !dir,
-            onPress: view.Handler(() => {
-              libDir = null
-              ensureLibrary(dir)
+          ui.text(
+            libFavOnly
+              ? (favList().length ? "Favorites · " + favList().length : "Favorites")
+              : items.length ? "Songs · " + items.length : "Songs",
+            { size: 13, weight: "semibold" },
+          ),
+          ui.row({ gap: 8, align: "center" }, [
+            tip(
+              libFavOnly ? "Show all songs" : "Show favorites only",
+              ui.iconButton({
+                icon: libFavOnly ? "star-filled" : "star",
+                label: libFavOnly ? "Show all songs" : "Show favorites only",
+                size: "small",
+                variant: libFavOnly ? "primary" : "ghost-muted",
+                pressed: libFavOnly,
+                onPress: view.Handler(() => { libFavOnly = !libFavOnly; fire() }),
+              }),
+            ),
+            ui.button({
+              text: libLoading ? "Scanning…" : "Refresh",
+              size: "small",
+              variant: "ghost",
+              disabled: libLoading || !dir,
+              onPress: view.Handler(() => {
+                libDir = null
+                ensureLibrary(dir)
+              }),
             }),
-          }),
+          ]),
         ])
         const rowFor = (item, i, list, assignPlaylist) => {
           const current = item.src === S.src
@@ -978,18 +997,25 @@ export default plugin.defineWindow((ctx) => {
         const favSection = favRows.length
           ? [ui.text("FAVORITES", { size: 11, weight: "semibold", color: "text-weak", tracking: 1 }), ...favRows]
           : []
-        if (!items.length) {
+        const visibleItems = libFavOnly ? favItems : items
+        const visibleRows = visibleItems.map((item, i) => rowFor(item, i, visibleItems, true))
+        if (!visibleItems.length) {
           return ui.col({ gap: 8, pad: 12, w: "full", h: "full" }, [
             header,
             ...pinnedSection,
             ...favSection,
-            ui.text(libLoading ? "Scanning workspace…" : "No audio files found in this workspace.", { size: 12, color: "text-weak" }),
+            ui.text(
+              libLoading ? "Scanning workspace…"
+                : libFavOnly ? "No favorites yet — star a song to add it here."
+                : "No audio files found in this workspace.",
+              { size: 12, color: "text-weak" },
+            ),
           ])
         }
         return ui.col({ gap: 6, pad: 10, w: "full", h: "full" }, [
           header,
           ...pinnedSection,
-          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, [...favSection, ...rows]),
+          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, [...(libFavOnly ? [] : favSection), ...visibleRows]),
         ])
       })
     },
