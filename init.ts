@@ -922,7 +922,10 @@ export default plugin.defineWindow((ctx) => {
             ],
           )
         })
-        return ui.col({ gap: 6, pad: 10, w: "full" }, [header, ...rows])
+        return ui.col({ gap: 6, pad: 10, w: "full", h: "full" }, [
+          header,
+          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, rows),
+        ])
       })
     },
   })
