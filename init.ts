@@ -22,9 +22,24 @@ const MIME = {
   mp3: "audio/mpeg",
   wav: "audio/wav",
   ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/opus",
   m4a: "audio/mp4",
+  m4b: "audio/mp4",
   aac: "audio/aac",
+  aif: "audio/aiff",
+  aiff: "audio/aiff",
+  webm: "audio/webm",
+  wma: "audio/x-ms-wma",
+  mka: "audio/x-matroska",
+  ape: "audio/ape",
+  dsf: "audio/dsf",
+  dff: "audio/dff",
 }
+// Formats the host accepts via PlayBytesAsync directly. Anything else is
+// transcoded to FLAC with ffmpeg first (same path as a seek slice), so any
+// ffmpeg-readable format plays.
+const HOST_BYTES = { flac: 1, mp3: 1, wav: 1, ogg: 1, oga: 1, m4a: 1, m4b: 1, aac: 1 }
 const MAX_BYTES = 32 * 1024 * 1024
 
 function extOf(src) {
@@ -43,7 +58,7 @@ function fmt(sec) {
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")
 }
 
-const AUDIO_EXT = /\.(flac|mp3|wav|ogg|m4a|aac)(\?.*)?$/i
+const AUDIO_EXT = /\.(flac|mp3|wav|ogg|oga|opus|m4a|m4b|aac|aif|aiff|webm|wma|mka|ape|dsf|dff)(\?.*)?$/i
 const META_KEYS = ["artist", "album", "genre", "mood", "year", "notes", "bpm", "key"]
 
 function parse(code) {
@@ -107,6 +122,7 @@ export default plugin.defineWindow((ctx) => {
   const SessionsSvc = ctx.GetService("Sessions")
   const TabsSvc = ctx.GetService("Tabs")
   const DialogSvc = ctx.GetService("Dialog")
+  const LayoutSvc = ctx.GetService("Layout")
   const metaBySrc = new Map() // src -> parsed item (with artist/lyrics/etc)
   const ConsoleSvc = ctx.GetService("Console")
   const changed = ctx.CreateSignal()
@@ -292,14 +308,17 @@ export default plugin.defineWindow((ctx) => {
         } else {
           let bytes = null
           try {
-            bytes = offset > 0 ? await sliceBytes(src, offset) : await fullBytes(src)
+            bytes =
+              offset > 0 || !HOST_BYTES[extOf(src)]
+                ? await sliceBytes(src, offset)
+                : await fullBytes(src)
           } catch (err) {
             ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
           }
           if (myGen !== S.gen) return
           if (bytes && bytes.length && bytes.length <= MAX_BYTES) {
             S.status = "playing"; S.segStart = Date.now(); fire()
-            const promise = Audio.PlayBytesAsync(bytes, offset > 0 ? "audio/flac" : (MIME[extOf(src)] || "audio/flac"), { volume: gain })
+            const promise = Audio.PlayBytesAsync(bytes, offset > 0 || !HOST_BYTES[extOf(src)] ? "audio/flac" : (MIME[extOf(src)] || "audio/flac"), { volume: gain })
             if (paused && myGen === S.gen) {
               safe(() => Audio.Pause())
               S.status = "paused"; S.position = S.offset; fire()
@@ -387,6 +406,75 @@ export default plugin.defineWindow((ctx) => {
     }
     const wasPaused = S.status === "paused" || S.status === "stopped" || S.status === "ended" || S.status === "idle"
     startTrack(S.src, S.label, t, wasPaused)
+  }
+
+  // Library sidebar state: audio files found under the workspace folder.
+  let libFiles = []
+  let libDir = null
+  let libLoading = false
+  function ensureLibrary(dir) {
+    if (!dir || libLoading) return
+    if (libDir === dir && libFiles.length) return
+    libLoading = true
+    spawn(async () => {
+      try {
+        const out = await runProcess("find", [dir, "-maxdepth", "3", "-type", "f"], 30)
+        const seen = new Set()
+        const files = []
+        for (const line of String(out.stdout || "").split(/\n/)) {
+          const p = line.trim()
+          if (!p || !AUDIO_EXT.test(p) || seen.has(p)) continue
+          seen.add(p)
+          files.push({ label: basename(p).replace(AUDIO_EXT, ""), src: p })
+        }
+        files.sort((a, b) => a.label.localeCompare(b.label))
+        libFiles = files.slice(0, 200)
+        libDir = dir
+        for (const f of libFiles.slice(0, 60)) probeDuration(f.src)
+      } catch (err) {
+        ConsoleSvc.Error("small-audio: library scan failed: " + String(err))
+      }
+      libLoading = false
+      fire()
+    })
+  }
+
+  function openInFinder(item) {
+    spawn(async () => {
+      try {
+        await runProcess("open", ["-R", item.src], 30)
+      } catch (err) {
+        ConsoleSvc.Error("small-audio: open in Finder failed: " + String(err))
+      }
+    })
+  }
+
+  async function deleteLibraryItem(item, items) {
+    let ok = false
+    try {
+      ok = await DialogSvc.ConfirmAsync({
+        title: "Delete song?",
+        body: item.label + "\n" + item.src,
+        confirmLabel: "Delete",
+        cancelLabel: "Cancel",
+        destructive: true,
+      })
+    } catch (err) {
+      ConsoleSvc.Error("small-audio: delete confirm failed: " + String(err))
+      return
+    }
+    if (!ok) return
+    try {
+      await runProcess("rm", [item.src], 30)
+    } catch (err) {
+      ConsoleSvc.Error("small-audio: delete failed: " + String(err))
+      return
+    }
+    libFiles = libFiles.filter((f) => f.src !== item.src)
+    if (S.playlist === items) S.playlist = libFiles
+    metaBySrc.delete(item.src)
+    if (S.src === item.src) stop()
+    fire()
   }
 
   // src -> { sessionId, messageId, server } of the turn whose ```audio
@@ -598,9 +686,23 @@ export default plugin.defineWindow((ctx) => {
       return ui.frame(
         { direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 },
         [
-          ui.row({ gap: 8, align: "center" }, [
-            ui.text(S.src ? S.label : items[0].label, { size: 13, weight: "semibold" }),
-            ...(statusBit ? [ui.text(statusBit, { size: 11, color: S.status === "error" ? "status-danger" : "text-weak" })] : []),
+          ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
+            ui.row({ gap: 8, align: "center" }, [
+              ui.text(S.src ? S.label : items[0].label, { size: 13, weight: "semibold" }),
+              ...(statusBit ? [ui.text(statusBit, { size: 11, color: S.status === "error" ? "status-danger" : "text-weak" })] : []),
+            ]),
+            tip(
+              "Song library",
+              ui.iconButton({
+                icon: "sidebar",
+                label: "Song library",
+                size: "small",
+                variant: "ghost-muted",
+                onPress: view.Handler(() => {
+                  try { LayoutSvc.TogglePanel("library") } catch (err) { ConsoleSvc.Error("small-audio: open library failed: " + String(err)) }
+                }),
+              }),
+            ),
           ]),
           ui.col({ gap: 2 }, trackRows),
           ui.slider({
@@ -721,6 +823,106 @@ export default plugin.defineWindow((ctx) => {
             ...(item.src ? [ui.text(item.src, { size: 11, color: "text-weak", mono: true, truncate: true })] : []),
           ]),
         ])
+      })
+    },
+  })
+
+  // Library sidebar: audio files found under the workspace folder, current
+  // song highlighted. Clicking a row plays it and makes the library list
+  // the active playlist (Prev/Next walk it). Opened from the header
+  // folder button in the session.header slot.
+  ctx.AddPanel({
+    id: "library",
+    title: "Songs",
+    description: "Audio files in this workspace",
+    icon: "folder",
+    width: 320,
+    render: (view, props) => {
+      const dir = props && props.directory ? props.directory : null
+      ensureLibrary(dir)
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length].join("|")
+      return view.Memo("library", key, () => {
+        const items = libFiles
+        const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
+          ui.text(items.length ? "Songs · " + items.length : "Songs", { size: 13, weight: "semibold" }),
+          ui.button({
+            text: libLoading ? "Scanning…" : "Refresh",
+            size: "small",
+            variant: "ghost",
+            disabled: libLoading || !dir,
+            onPress: view.Handler(() => {
+              libDir = null
+              ensureLibrary(dir)
+            }),
+          }),
+        ])
+        if (!items.length) {
+          return ui.col({ gap: 8, pad: 12, w: "full" }, [
+            header,
+            ui.text(libLoading ? "Scanning workspace…" : "No audio files found in this workspace.", { size: 12, color: "text-weak" }),
+          ])
+        }
+        const rows = items.map((item, i) => {
+          const current = item.src === S.src
+          const d = durations.get(item.src) || 0
+          const glyph = current && S.status === "playing"
+            ? ui.icon("pause", { size: 12 })
+            : current && S.status === "paused"
+              ? ui.icon("play", { size: 12 })
+              : ui.box({ w: 14, h: 12 }, [])
+          return ui.frame(
+            {
+              direction: "row", align: "center", justify: "between", w: "full", radius: 6, px: 8, py: 8,
+              hover: "surface-2", press: "surface-2", selected: current,
+              onPress: view.Handler(() => {
+                S.playlist = items
+                if (current && S.status === "playing") pause()
+                else if (current && S.status === "paused") resume()
+                else { S.index = i; startTrack(item.src, item.label, 0, false) }
+              }),
+            },
+            [
+              ui.row({ gap: 8, align: "center" }, [
+                glyph,
+                ui.text(item.label, { size: 13, weight: current ? "semibold" : undefined, color: current ? undefined : "text-weak" }),
+              ]),
+              ui.row({ gap: 8, align: "center" }, [
+                ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
+                tip(
+                  "Details & lyrics · " + item.label,
+                  ui.iconButton({
+                    icon: "info",
+                    label: "Details & lyrics",
+                    size: "small",
+                    variant: "ghost-muted",
+                    onPress: view.Handler(() => DialogSvc.Open("details", { src: item.src })),
+                  }),
+                ),
+                tip(
+                  "Show in Finder",
+                  ui.iconButton({
+                    icon: "folder-open",
+                    label: "Show in Finder",
+                    size: "small",
+                    variant: "ghost-muted",
+                    onPress: view.Handler(() => openInFinder(item)),
+                  }),
+                ),
+                tip(
+                  "Delete",
+                  ui.iconButton({
+                    icon: "trash",
+                    label: "Delete",
+                    size: "small",
+                    variant: "ghost-muted",
+                    onPress: view.Handler(() => { void deleteLibraryItem(item, items) }),
+                  }),
+                ),
+              ]),
+            ],
+          )
+        })
+        return ui.col({ gap: 6, pad: 10, w: "full" }, [header, ...rows])
       })
     },
   })

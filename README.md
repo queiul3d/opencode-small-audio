@@ -41,8 +41,11 @@ second line of the song
 - Info keys: `@artist @album @genre @mood @year @bpm @key @notes`, and `@lyrics`
   (following lines until the next `@directive` or track line).
 - Each row's ⓘ button opens that song's details/lyrics dialog.
-- Opening an audio file (flac/mp3/wav/ogg/m4a/aac) in the file panel shows the
-  same player.
+- Opening an audio file in the file panel shows the same player. Supported
+  formats include flac, mp3, wav, ogg/oga/opus, m4a/m4b, aac, aiff, webm, wma,
+  mka, ape, dsf/dff — formats the host player can't take directly are
+  transcoded to FLAC via ffmpeg on the fly, so any ffmpeg-readable file plays
+  (and seeks).
 
 ## Features
 
