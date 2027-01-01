@@ -451,9 +451,38 @@ export default plugin.defineWindow((ctx) => {
     return 0
   }
 
+  // Process stdout is capped at 16 MiB (a 26 MB FLAC read with `cat` came
+  // back as exactly 16,777,216 bytes and the host player stopped ~2 min in).
+  // Read large files in 4 MiB `dd` chunks into one Uint8Array instead.
+  const CHUNK = 4 * 1024 * 1024
   async function fullBytes(src) {
-    const out = await runProcess("cat", [src], 30, true)
-    return out.stdoutBytes
+    let total = 0
+    try {
+      const wc = await runProcess("wc", ["-c", src], 30)
+      total = parseInt(String(wc.stdout || "").trim(), 10) || 0
+    } catch (err) {}
+    if (total > 0 && total <= CHUNK) {
+      const out = await runProcess("cat", [src], 30, true)
+      return out.stdoutBytes
+    }
+    if (!(total > 0)) {
+      const out = await runProcess("cat", [src], 30, true)
+      return out.stdoutBytes
+    }
+    const result = new Uint8Array(total)
+    let off = 0
+    let k = 0
+    while (off < total) {
+      const out = await runProcess("dd", ["if=" + src, "bs=" + CHUNK, "skip=" + k, "count=1"], 60, true)
+      const chunk = out.stdoutBytes
+      if (!chunk || !chunk.length) break
+      const n = Math.min(chunk.length, total - off)
+      result.set(n === chunk.length ? chunk : chunk.subarray(0, n), off)
+      off += n
+      k++
+      if (chunk.length < CHUNK) break
+    }
+    return result.subarray(0, off)
   }
 
   // ACE-generated FLACs carry total_samples = 0 in STREAMINFO ("length
@@ -468,21 +497,6 @@ export default plugin.defineWindow((ctx) => {
     const rnd = Math.floor(Math.random() * 0xffffff).toString(36)
     const base = (typeof process !== "undefined" && process.env && process.env.TMPDIR) ? String(process.env.TMPDIR) : "/tmp/"
     return base.replace(/\/+$/, "") + "/small-audio-" + Date.now().toString(36) + "-" + tmpSeq + "-" + rnd + ".flac"
-  }
-
-  async function flacUnknownLength(src) {
-    if (extOf(src) !== "flac") return false
-    try {
-      const out = await runProcess("head", ["-c", "42", src], 10, true)
-      const b = out.stdoutBytes
-      if (!b || b.length < 42) return false
-      if (b[0] !== 0x66 || b[1] !== 0x4c || b[2] !== 0x61 || b[3] !== 0x43) return false // "fLaC"
-      const hi = b[21] & 0x0f // last 36 bits of STREAMINFO = total samples
-      const lo = ((b[22] << 24) | (b[23] << 16) | (b[24] << 8) | b[25]) >>> 0
-      return hi === 0 && lo === 0
-    } catch (err) {
-      return false
-    }
   }
 
   async function flacViaTempFile(src, offset) {
@@ -548,44 +562,49 @@ export default plugin.defineWindow((ctx) => {
       let completed = false
       try {
         const gain = S.muted ? 0 : S.volume
-        if (/^https?:\/\//i.test(src) && !offset) {
+        const isUrl = /^https?:\/\//i.test(src)
+        if (isUrl && !offset) {
           S.status = "playing"; S.segStart = Date.now(); fire()
           completed = await Audio.PlayFileAsync(src, { volume: gain })
         } else {
-          let bytes = null
-          try {
-            const unk = offset === 0 ? await flacUnknownLength(src) : false
-            dbg(`startTrack src=${basename(src)} offset=${offset} flacUnknownLength=${unk} hasNativeSeek=${hasNativeSeek}`)
-            bytes =
-              offset > 0 || !HOST_BYTES[extOf(src)]
-                ? await sliceBytes(src, offset)
-                : unk
-                  ? await flacViaTempFile(src, 0)
-                  : await fullBytes(src)
-            dbg(`bytes ready src=${basename(src)} len=${bytes ? bytes.length : 0}`)
-          } catch (err) {
-            dbg(`read failed src=${basename(src)}: ${err}`)
-            ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
-          }
-          if (myGen !== S.gen) return
-          if (bytes && bytes.length && bytes.length <= MAX_BYTES) {
-            S.status = "playing"; S.segStart = Date.now(); fire()
-            const promise = Audio.PlayBytesAsync(bytes, offset > 0 || !HOST_BYTES[extOf(src)] ? "audio/flac" : (MIME[extOf(src)] || "audio/flac"), { volume: gain })
-            if (paused && myGen === S.gen) {
-              safe(() => Audio.Pause())
-              S.status = "paused"; S.position = S.offset; fire()
-              // The player may not be ready for the first Pause; re-apply it.
-              spawn(async () => {
-                if (typeof task !== "undefined" && task && typeof task.wait === "function") {
-                  try { await task.wait(0.35) } catch (err) {}
-                }
-                if (myGen === S.gen && S.status === "paused") safe(() => Audio.Pause())
-              })
-            }
-            completed = await promise
-          } else if (!offset && !/^https?:\/\//i.test(src)) {
+          // Local file at offset 0: play straight from disk first
+          // (workspace-confined file, no byte copy, no 16 MiB stdout cap).
+          if (!isUrl && offset === 0) {
+            dbg(`startTrack(file) src=${basename(src)}`)
             S.status = "playing"; S.segStart = Date.now(); fire()
             completed = await Audio.PlayFileAsync(src, { volume: gain })
+            if (myGen !== S.gen) return
+            if (!completed) dbg(`PlayFileAsync returned false src=${basename(src)}; falling back to bytes`)
+          }
+          if (!completed) {
+            let bytes = null
+            try {
+              bytes =
+                offset > 0 || !HOST_BYTES[extOf(src)]
+                  ? await sliceBytes(src, offset)
+                  : await fullBytes(src)
+              dbg(`bytes ready src=${basename(src)} offset=${offset} len=${bytes ? bytes.length : 0}`)
+            } catch (err) {
+              dbg(`read failed src=${basename(src)}: ${err}`)
+              ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
+            }
+            if (myGen !== S.gen) return
+            if (bytes && bytes.length && bytes.length <= MAX_BYTES) {
+              S.status = "playing"; S.segStart = Date.now(); fire()
+              const promise = Audio.PlayBytesAsync(bytes, offset > 0 || !HOST_BYTES[extOf(src)] ? "audio/flac" : (MIME[extOf(src)] || "audio/flac"), { volume: gain })
+              if (paused && myGen === S.gen) {
+                safe(() => Audio.Pause())
+                S.status = "paused"; S.position = S.offset; fire()
+                // The player may not be ready for the first Pause; re-apply it.
+                spawn(async () => {
+                  if (typeof task !== "undefined" && task && typeof task.wait === "function") {
+                    try { await task.wait(0.35) } catch (err) {}
+                  }
+                  if (myGen === S.gen && S.status === "paused") safe(() => Audio.Pause())
+                })
+              }
+              completed = await promise
+            }
           }
         }
       } catch (err) {
