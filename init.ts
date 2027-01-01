@@ -1040,7 +1040,7 @@ export default plugin.defineWindow((ctx) => {
             ? ui.icon("pause", { size: 15 })
             : current && S.status === "paused"
               ? ui.icon("play", { size: 15 })
-              : ui.icon("play", { size: 15, color: "text-weak" })
+              : ui.box({ w: 14, h: 12 }, [])
           return ui.frame(
             {
               direction: "row", align: "center", justify: "between", w: "full", radius: 6, px: 8, py: 8,
