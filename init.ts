@@ -1068,7 +1068,6 @@ export default plugin.defineWindow((ctx) => {
           return ui.col({ gap: 8, pad: 12, w: "full", h: "full" }, [
             header,
             ...pinnedSection,
-            ...favSection,
             ui.text(
               libLoading ? "Scanning workspace…"
                 : libFavOnly ? "No favorites yet — star a song to add it here."
@@ -1082,7 +1081,7 @@ export default plugin.defineWindow((ctx) => {
         return ui.col({ gap: 6, pad: 10, w: "full", h: "full" }, [
           header,
           ...pinnedSection,
-          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, [...(libFavOnly ? [] : favSection), ...visibleRows]),
+          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, visibleRows),
           ...bottomBar,
         ])
       })
