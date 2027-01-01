@@ -1080,7 +1080,6 @@ export default plugin.defineWindow((ctx) => {
           seekBarNode(view, pos, dur, { key: "seek" }),
           ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
             ui.row({ gap: 8, align: "center" }, [
-              ui.text(fmt(pos) + " / " + fmt(dur), { w: 76, size: 12, tabular: true, color: "text-weak" }),
               tip(playInfo + (S.label ? " · " + S.label : ""), ui.iconButton({
                 icon: S.status === "playing" ? "pause" : "play",
                 label: playInfo,
@@ -1095,6 +1094,7 @@ export default plugin.defineWindow((ctx) => {
               tip(prevItem ? "Prev · " + prevItem.label : "Prev", ui.iconButton({ icon: "arrow-left", label: "Prev", size: "small", variant: "ghost", disabled: items.length < 2, onPress: view.Handler(() => playAt((curIdx < 0 ? 0 : curIdx) - 1, items)) })),
               tip(nextItem ? "Next · " + nextItem.label : "Next", ui.iconButton({ icon: "arrow-right", label: "Next", size: "small", variant: "ghost", disabled: items.length < 2, onPress: view.Handler(() => playAt((curIdx < 0 ? -1 : curIdx) + 1, items)) })),
               tip("Stop", ui.iconButton({ icon: "stop", label: "Stop", size: "small", variant: "ghost", disabled: !(S.status === "playing" || S.status === "paused"), onPress: view.Handler(() => stop()) })),
+              ui.text(fmt(pos) + " / " + fmt(dur), { w: 76, size: 12, tabular: true, color: "text-weak" }),
             ]),
             ui.row({ gap: 8, align: "center" }, [
               tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
