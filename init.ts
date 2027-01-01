@@ -123,6 +123,7 @@ export default plugin.defineWindow((ctx) => {
   const TabsSvc = ctx.GetService("Tabs")
   const DialogSvc = ctx.GetService("Dialog")
   const LayoutSvc = ctx.GetService("Layout")
+  const ComposerSvc = ctx.GetService("Composer")
   const StoreSvc = ctx.GetService("Store")
   const favStore = StoreSvc.Value("favorites", [])
   const metaBySrc = new Map() // src -> parsed item (with artist/lyrics/etc)
@@ -207,6 +208,28 @@ export default plugin.defineWindow((ctx) => {
     )
   }
   try { favStore.Changed.Connect(() => fire()) } catch (err) {}
+
+  // Attach a song file to the active composer (chat draft) as a file card.
+  function attachButton(view, item) {
+    return tip(
+      "Attach to chat",
+      ui.iconButton({
+        icon: "attach",
+        label: "Attach to chat",
+        size: "small",
+        variant: "ghost-muted",
+        onPress: view.Handler(() => {
+          let id = null
+          try { id = ComposerSvc.AttachFile({ path: item.src }) } catch (err) { ConsoleSvc.Error("small-audio: attach threw: " + String(err)) }
+          if (id) {
+            try { ComposerSvc.Focus() } catch (err) {}
+          } else {
+            ConsoleSvc.Error("small-audio: attach to chat failed for " + item.src)
+          }
+        }),
+      }),
+    )
+  }
 
   // Shown in place of the (disabled) jump-back button when the current
   // song has no player block to jump to (e.g. played from the sidebar).
@@ -712,6 +735,7 @@ export default plugin.defineWindow((ctx) => {
             ui.row({ gap: 8, align: "center" }, [
               ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
               starButton(view, item),
+              attachButton(view, item),
               tip(
                 "Details & lyrics · " + item.label,
                 ui.iconButton({
@@ -963,6 +987,7 @@ export default plugin.defineWindow((ctx) => {
               ui.row({ gap: 8, align: "center" }, [
                 ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
                 starButton(view, item),
+                attachButton(view, item),
                 tip(
                   "Details & lyrics · " + item.label,
                   ui.iconButton({
