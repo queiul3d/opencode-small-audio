@@ -61,6 +61,23 @@ function fmt(sec) {
 const AUDIO_EXT = /\.(flac|mp3|wav|ogg|oga|opus|m4a|m4b|aac|aif|aiff|webm|wma|mka|ape|dsf|dff)(\?.*)?$/i
 const META_KEYS = ["artist", "album", "genre", "mood", "year", "notes", "bpm", "key"]
 
+// Clean up lyric text for display: literal \n / " / " markers become line
+// breaks; bracketed section tags like [verse], [<chorus>], [verse: female]
+// go on their own line with a blank line above them.
+function normalizeLyrics(raw) {
+  let t = String(raw || "")
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\/[ \t]+/g, "\n")
+    .replace(/[ \t]+\/[ \t]*$/gm, "\n")
+  t = t.replace(/\[\s*\]/g, "") // empty [] removed
+  t = t.replace(/\[[ \t]*<+[ \t]*([^\[\]<>]+?)[ \t]*>+[ \t]*\]/g, "[$1]") // [<verse>] -> [verse]
+  t = t.replace(/[ \t]*\[([^\[\]\n]{1,80})\][ \t]*(\n?)/g, (m, tag) => "\n\n[" + tag.trim() + "]\n")
+  t = t.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n")
+  return t.trim()
+}
+
 function parse(code) {
   const items = []
   let loop = false
@@ -108,16 +125,7 @@ function parse(code) {
     items.push(cur)
   }
   for (const it of items) {
-    // Some lyrics arrive with literal "\n" escapes instead of real line
-    // breaks; turn those into newlines so they don't show as text markers.
-    const lyr = (it.lyricsLines || [])
-      .join("\n")
-      .replace(/\\r\\n/g, "\n")
-      .replace(/\\n/g, "\n")
-      .replace(/\r\n?/g, "\n")
-      .replace(/[ \t]+\/[ \t]+/g, "\n")
-      .replace(/[ \t]+\/[ \t]*$/gm, "\n")
-      .trim()
+    const lyr = normalizeLyrics((it.lyricsLines || []).join("\n"))
     it.lyrics = lyr || null
     delete it.lyricsLines
   }
