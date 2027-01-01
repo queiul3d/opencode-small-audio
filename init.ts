@@ -303,57 +303,49 @@ export default plugin.defineWindow((ctx) => {
     else void fn()
   }
 
-  // Thumb-less song progress bar: a canvas drawing only track + accent fill.
-  // Pointer down/move deliberately do NOT fire() — a re-render mid-gesture
-  // would replace the canvas node and the pointer-up (the seek commit) would
-  // be lost. The ticker watchdog commits the last scrub position if the up
-  // event never arrives.
-  let seekDrag = false
-  let seekAt = 0
+  // Thumb-less song progress bar. The real ui.slider stays in flow and
+  // handles all clicking/dragging (canvas pointer events never fired in this
+  // host); a non-interactive canvas is pinned over it, painting the card
+  // background plus the plain track + accent fill, hiding the slider's thumb.
   function seekBarNode(view, pos, dur, extra) {
     const o = extra || {}
-    const W = 1000, H = 16, barH = 4, y = (H - barH) / 2
+    const W = 1000, H = 100, barH = 22, y = (H - barH) / 2
     const disabled = !dur || !S.src
     const frac = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0
     const fillW = frac <= 0 ? 0 : Math.max(barH, frac * W)
-    const shapes = [{ kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" }]
+    const shapes = [
+      { kind: "rect", rect: [0, 0, W, H], fill: o.bg || "surface-1" },
+      { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" },
+    ]
     if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
-    const nxOf = (ev) => (ev && typeof ev.nx === "number") ? Math.max(0, Math.min(1, ev.nx)) : null
-    const props = {
-      key: o.key || "seekbar",
-      h: H,
+    const slider = ui.slider({
+      key: "seek-slider",
+      w: "full",
+      value: pos,
+      min: 0,
+      max: Math.max(dur, 0.001),
+      step: 0.1,
+      disabled,
+      onChange: view.Handler((ev) => {
+        if (!ev || typeof ev.numberValue !== "number") return
+        if (ev.committed === false) {
+          S.scrubbing = true; S.scrubPos = ev.numberValue; fire()
+        } else {
+          seekTo(ev.numberValue)
+        }
+      }),
+    })
+    const overlay = ui.canvas({
+      pin: { left: 0, top: 0, right: 0, bottom: 0 },
+      w: "full",
+      h: "full",
       viewBox: [W, H],
-      label: "Seek",
-      cursor: disabled ? "default" : "pointer",
       shapes,
-      onPointerDown: view.Handler((ev) => {
-        if (disabled) return
-        const f = nxOf(ev)
-        if (f === null) return
-        seekDrag = true
-        seekAt = Date.now()
-        S.scrubbing = true
-        S.scrubPos = f * dur
-      }),
-      onPointerMove: view.Handler((ev) => {
-        if (disabled || !seekDrag) return
-        const f = nxOf(ev)
-        if (f === null) return
-        seekAt = Date.now()
-        S.scrubPos = f * dur
-      }),
-      onPointerUp: view.Handler((ev) => {
-        if (disabled || !seekDrag) return
-        const f = nxOf(ev)
-        if (f !== null) S.scrubPos = f * dur
-        seekDrag = false
-        seekAt = 0
-        seekTo(S.scrubPos)
-      }),
-    }
+    })
+    const props = { w: "full" }
+    if (o.key) props.key = o.key
     if (o.grow !== undefined) props.grow = o.grow
-    else props.w = "full"
-    return ui.canvas(props)
+    return ui.box(props, [slider, overlay])
   }
 
   function clockPos() {
@@ -393,14 +385,6 @@ export default plugin.defineWindow((ctx) => {
           }
           if (cleared) { attachedVersion++; fire() }
         }
-        // Watchdog: if a seek-bar drag never delivered pointer-up (e.g.
-        // pointer released outside), commit the last scrub position.
-        if (seekDrag && Date.now() - seekAt > 1200) {
-          seekDrag = false
-          if (S.scrubPos > 0) seekTo(S.scrubPos)
-          continue
-        }
-        if (seekDrag) continue // no redraws while dragging the seek bar
         if (S.status !== "playing") { lastSec = -1; continue }
         // Own clock only. Audio.Position().time is relative to the current
         // clip (a slice restarts at 0), and its duration would overwrite the
