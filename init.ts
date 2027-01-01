@@ -328,7 +328,7 @@ export default plugin.defineWindow((ctx) => {
       value: pos,
       min: 0,
       max: Math.max(dur, 0.001),
-      step: 1,
+      step: 0.1,
       disabled,
       onChange: view.Handler((ev) => {
         if (!ev || typeof ev.numberValue !== "number") return
@@ -366,7 +366,7 @@ export default plugin.defineWindow((ctx) => {
   if (typeof task !== "undefined" && task && typeof task.spawn === "function" && typeof task.wait === "function") {
     task.spawn(async () => {
       for (;;) {
-        try { await task.wait(0.25) } catch (err) { break }
+        try { await task.wait(0.1) } catch (err) { break }
         // Detect attachments the user removed manually from the composer:
         // empty composer clears all; otherwise probe the file attachment
         // id every ~2s (UpdateAttachment returns false once it's gone).
@@ -376,7 +376,7 @@ export default plugin.defineWindow((ctx) => {
           try {
             if (ComposerSvc.IsEmpty()) { attachedBySrc.clear(); cleared = true }
           } catch (err) {}
-          if (!cleared && attPoll % 8 === 0) {
+          if (!cleared && attPoll % 20 === 0) {
             for (const pair of Array.from(attachedBySrc.entries())) {
               const src = pair[0]
               const entry = pair[1]
@@ -394,10 +394,14 @@ export default plugin.defineWindow((ctx) => {
         // clip (a slice restarts at 0) and its duration is slice-length —
         // mixing it in broke seeking once FLAC headers had a real duration.
         S.position = clockPos()
-        const sec = Math.floor(S.scrubbing ? S.scrubPos : S.position)
+        // Redraw every tick (10 Hz) so the progress bar glides smoothly. No
+        // redraws while scrubbing so the slider's drag isn't interrupted; the
+        // slider's own onChange fires handle that preview.
+        if (S.scrubbing) continue
+        fire()
+        const sec = Math.floor(S.position)
         if (sec !== lastSec) {
           lastSec = sec
-          fire()
           if (sec % 10 === 0) {
             let host = "n/a"
             try { const hp = Audio.Position(); if (hp) host = `${(hp.time || 0).toFixed(1)}/${(hp.duration || 0).toFixed(1)}` } catch (err) {}
@@ -954,7 +958,7 @@ export default plugin.defineWindow((ctx) => {
     const dur = S.duration || durations.get(S.src) || 0
     const flashing = !!(S.flashSrc && Date.now() < S.flashUntil)
     const memoKey = [
-      changed.Version(), S.status, S.src, Math.floor(pos), Math.floor(dur),
+      changed.Version(), S.status, S.src, pos.toFixed(2), Math.floor(dur),
       Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0,
       flashing ? "flash:" + S.flashSrc + ":" + S.flashTick : "",
       "fav" + favStore.Version(), "att" + attachedVersion,
@@ -1171,7 +1175,7 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", Math.floor(S.status === "playing" ? clockPos() : S.position), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", (S.status === "playing" ? clockPos() : S.position).toFixed(2), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length, "att" + attachedVersion].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
