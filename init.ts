@@ -554,6 +554,36 @@ export default plugin.defineWindow((ctx) => {
     return flacViaTempFile(src, offset)
   }
 
+  // Seek slices can be >10 MB, which the plugin JS engine cannot allocate
+  // as one Uint8Array ("RangeError: Invalid array length"), so large slices
+  // are written by ffmpeg straight into a temp file inside the workspace and
+  // played with PlayFileAsync (workspace-confined), never through JS memory.
+  let sliceSeq = 0
+  let currentSlice = null
+  function sliceTempDir() {
+    let dir = null
+    try { const d = ComposerSvc.Directory(); if (d) dir = String(d) } catch (err) {}
+    if (!dir) { try { const r = SessionsSvc.Routed(); if (r && r.directory) dir = String(r.directory) } catch (err) {} }
+    if (!dir) { try { const r = S.originSessionId ? SessionsSvc.Get(S.originSessionId) : null; if (r && r.directory) dir = String(r.directory) } catch (err) {} }
+    return dir ? dir.replace(/\/+$/, "") + "/.opencode/small-audio-tmp" : null
+  }
+  function cleanupSlice() {
+    if (!currentSlice) return
+    const p = currentSlice
+    currentSlice = null
+    try { Process.RunAsync({ program: "rm", args: ["-f", p], timeout: 10 }).catch(() => {}) } catch (err) {}
+  }
+  async function makeSliceFile(src, offset) {
+    const dir = sliceTempDir()
+    if (!dir) return null
+    await runProcess("mkdir", ["-p", dir], 15)
+    sliceSeq++
+    const out = dir + "/seek-" + Date.now().toString(36) + "-" + sliceSeq + ".flac"
+    const args = ["-y", "-v", "error", "-ss", String(offset), "-i", src, "-c:a", "flac", "-f", "flac", out]
+    await runProcess("ffmpeg", args, 180)
+    return out
+  }
+
   function playAt(index, playlist) {
     if (playlist) S.playlist = playlist
     if (!S.playlist.length) return
@@ -590,12 +620,25 @@ export default plugin.defineWindow((ctx) => {
     probeDuration(src)
     fire()
     safe(() => Audio.Stop())
+    cleanupSlice()
 
     const run = async () => {
       let completed = false
       try {
         const gain = S.muted ? 0 : S.volume
         const isUrl = /^https?:\/\//i.test(src)
+        const pauseSoon = () => {
+          if (!(paused && myGen === S.gen)) return
+          safe(() => Audio.Pause())
+          S.status = "paused"; S.position = S.offset; fire()
+          // The player may not be ready for the first Pause; re-apply it.
+          spawn(async () => {
+            if (typeof task !== "undefined" && task && typeof task.wait === "function") {
+              try { await task.wait(0.35) } catch (err) {}
+            }
+            if (myGen === S.gen && S.status === "paused") safe(() => Audio.Pause())
+          })
+        }
         if (isUrl && !offset) {
           S.status = "playing"; S.segStart = Date.now(); fire()
           completed = await Audio.PlayFileAsync(src, { volume: gain })
@@ -609,7 +652,31 @@ export default plugin.defineWindow((ctx) => {
             if (myGen !== S.gen) return
             if (!completed) dbg(`PlayFileAsync returned false src=${basename(src)}; falling back to bytes`)
           }
-          if (!completed) {
+          // Seek (offset > 0) or non-host format: prefer an ffmpeg slice file
+          // in the workspace (no JS Uint8Array size limit).
+          let viaBytes = !completed && offset === 0
+          if (!completed && offset > 0) {
+            try {
+              const sl = await makeSliceFile(src, offset)
+              if (sl) {
+                if (myGen !== S.gen) { try { await runProcess("rm", ["-f", sl], 10) } catch (err) {} ; return }
+                cleanupSlice()
+                currentSlice = sl
+                dbg(`slice file ready src=${basename(src)} offset=${offset} path=${sl}`)
+                S.status = "playing"; S.segStart = Date.now(); fire()
+                const promise = Audio.PlayFileAsync(sl, { volume: gain })
+                pauseSoon()
+                completed = await promise
+                if (!completed && myGen === S.gen) viaBytes = true
+              } else {
+                viaBytes = true
+              }
+            } catch (err) {
+              dbg(`slice file failed src=${basename(src)} offset=${offset}: ${err}; trying bytes`)
+              viaBytes = true
+            }
+          }
+          if (!completed && viaBytes) {
             let bytes = null
             try {
               bytes =
@@ -625,17 +692,7 @@ export default plugin.defineWindow((ctx) => {
             if (bytes && bytes.length && bytes.length <= MAX_BYTES) {
               S.status = "playing"; S.segStart = Date.now(); fire()
               const promise = Audio.PlayBytesAsync(bytes, offset > 0 || !HOST_BYTES[extOf(src)] ? "audio/flac" : (MIME[extOf(src)] || "audio/flac"), { volume: gain })
-              if (paused && myGen === S.gen) {
-                safe(() => Audio.Pause())
-                S.status = "paused"; S.position = S.offset; fire()
-                // The player may not be ready for the first Pause; re-apply it.
-                spawn(async () => {
-                  if (typeof task !== "undefined" && task && typeof task.wait === "function") {
-                    try { await task.wait(0.35) } catch (err) {}
-                  }
-                  if (myGen === S.gen && S.status === "paused") safe(() => Audio.Pause())
-                })
-              }
+              pauseSoon()
               completed = await promise
             }
           }
@@ -651,6 +708,7 @@ export default plugin.defineWindow((ctx) => {
       if (S.duration) S.position = S.duration
       if (S.loop) { playAt(S.index, S.playlist); return }
       S.status = "ended"; fire()
+      cleanupSlice()
       if (S.autoplay && S.playlist.length > 1 && S.index >= 0 && S.index < S.playlist.length - 1) {
         playAt(S.index + 1, S.playlist)
       }
@@ -685,6 +743,7 @@ export default plugin.defineWindow((ctx) => {
   function stop() {
     S.gen++
     safe(() => Audio.Stop())
+    cleanupSlice()
     S.status = "stopped"
     S.position = 0; S.offset = 0
     lastSec = -1
@@ -1375,6 +1434,6 @@ export default plugin.defineWindow((ctx) => {
   })
 
   try {
-    ctx.Disposing.Connect(() => safe(() => Audio.Stop()))
+    ctx.Disposing.Connect(() => { safe(() => Audio.Stop()); cleanupSlice() })
   } catch (err) {}
 })
