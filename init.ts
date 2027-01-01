@@ -341,20 +341,10 @@ export default plugin.defineWindow((ctx) => {
           if (cleared) { attachedVersion++; fire() }
         }
         if (S.status !== "playing") { lastSec = -1; continue }
-        if (hasNativeSeek) {
-          let p = null
-          try { p = Audio.Position() } catch (err) { p = null }
-          if (p && p.duration) {
-            S.duration = p.duration
-            S.position = p.time || 0
-            S.offset = S.position
-            S.segStart = Date.now()
-          } else {
-            S.position = clockPos()
-          }
-        } else {
-          S.position = clockPos()
-        }
+        // Own clock only. Audio.Position().time is relative to the current
+        // clip (a slice restarts at 0), and its duration would overwrite the
+        // full-track duration — both broke seeking after the FLAC header fix.
+        S.position = clockPos()
         const sec = Math.floor(S.scrubbing ? S.scrubPos : S.position)
         if (sec !== lastSec) { lastSec = sec; fire() }
       }
@@ -406,9 +396,48 @@ export default plugin.defineWindow((ctx) => {
     return out.stdoutBytes
   }
 
+  // ACE-generated FLACs carry total_samples = 0 in STREAMINFO ("length
+  // unknown"), which makes the host clip player stop early (~2 min into a
+  // 3 min song). FFmpeg writing to a real (seekable) file back-patches
+  // STREAMINFO with the true sample count, so re-encode to a temp FLAC file
+  // and read it back. Piped FLAC has the same unknown-length header, so
+  // slices go through the temp file as well.
+  async function tempFile() {
+    const out = await runProcess("mktemp", ["small-audio.XXXXXX"], 10)
+    return String(out.stdout || "").trim()
+  }
+
+  async function flacUnknownLength(src) {
+    if (extOf(src) !== "flac") return false
+    try {
+      const out = await runProcess("head", ["-c", "42", src], 10, true)
+      const b = out.stdoutBytes
+      if (!b || b.length < 42) return false
+      if (b[0] !== 0x66 || b[1] !== 0x4c || b[2] !== 0x61 || b[3] !== 0x43) return false // "fLaC"
+      const hi = b[21] & 0x0f // last 36 bits of STREAMINFO = total samples
+      const lo = ((b[22] << 24) | (b[23] << 16) | (b[24] << 8) | b[25]) >>> 0
+      return hi === 0 && lo === 0
+    } catch (err) {
+      return false
+    }
+  }
+
+  async function flacViaTempFile(src, offset) {
+    const tmp = await tempFile()
+    if (!tmp) throw new Error("mktemp failed")
+    try {
+      const args = ["-y", "-v", "error"]
+      if (offset > 0) args.push("-ss", String(offset))
+      args.push("-i", src, "-c:a", "flac", "-f", "flac", tmp)
+      await runProcess("ffmpeg", args, 180)
+      return await fullBytes(tmp)
+    } finally {
+      try { await runProcess("rm", ["-f", tmp], 10) } catch (err) {}
+    }
+  }
+
   async function sliceBytes(src, offset) {
-    const out = await runProcess("ffmpeg", ["-v", "error", "-ss", String(offset), "-i", src, "-f", "flac", "-"], 120, true)
-    return out.stdoutBytes
+    return flacViaTempFile(src, offset)
   }
 
   function playAt(index, playlist) {
@@ -461,7 +490,9 @@ export default plugin.defineWindow((ctx) => {
             bytes =
               offset > 0 || !HOST_BYTES[extOf(src)]
                 ? await sliceBytes(src, offset)
-                : await fullBytes(src)
+                : (await flacUnknownLength(src))
+                  ? await flacViaTempFile(src, 0)
+                  : await fullBytes(src)
           } catch (err) {
             ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
           }
@@ -540,20 +571,9 @@ export default plugin.defineWindow((ctx) => {
     if (!S.src || !S.duration) return
     const t = Math.max(0, Math.min(S.duration - 0.05, sec))
     S.scrubbing = false
-    // Fast path: native seek, but only when Position() proves it works.
-    if (hasNativeSeek && (S.status === "playing" || S.status === "paused")) {
-      let p = null
-      try { p = Audio.Position() } catch (err) { p = null }
-      if (p && p.duration) {
-        S.duration = p.duration
-        try {
-          Audio.Seek(t)
-          S.offset = t; S.position = t; S.segStart = Date.now(); lastSec = Math.floor(t)
-          fire()
-          return
-        } catch (err) { /* fall through to slice seek */ }
-      }
-    }
+    // Always seek by restarting from an ffmpeg slice. The host's native
+    // Audio.Seek() stops playback on these FLACs, and a slice's host time
+    // starts at 0 (it is a new clip), so we never mix host time into ours.
     const wasPaused = S.status === "paused" || S.status === "stopped" || S.status === "ended" || S.status === "idle"
     startTrack(S.src, S.label, t, wasPaused)
   }
