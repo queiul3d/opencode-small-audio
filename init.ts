@@ -1055,14 +1055,14 @@ export default plugin.defineWindow((ctx) => {
                     tip("Prev", ui.iconButton({ icon: "arrow-left", label: "Prev", size: "small", variant: "ghost", disabled: S.playlist.length < 2, onPress: view.Handler(() => playAt(S.index - 1, S.playlist)) })),
                     tip("Next", ui.iconButton({ icon: "arrow-right", label: "Next", size: "small", variant: "ghost", disabled: S.playlist.length < 2, onPress: view.Handler(() => playAt(S.index + 1, S.playlist)) })),
                     tip("Stop", ui.iconButton({ icon: "stop", label: "Stop", size: "small", variant: "ghost", disabled: !(S.status === "playing" || S.status === "paused"), onPress: view.Handler(() => stop()) })),
-                    barFound ? tip("Show player · " + S.label, ui.iconButton({
-                      icon: "arrow-up-right", label: "Show player", size: "small", variant: "ghost",
+                    tip("Show player · " + S.label, ui.iconButton({
+                      icon: "arrow-up-right", label: "Show player", size: "small", variant: "ghost", disabled: !barFound,
                       onPress: view.Handler(() => {
                         const hit = locateSrc(S.src, S.label, panelSessionId)
                         if (!hit) { ConsoleSvc.Error("small-audio: jump-to-player: no message found for " + S.src); return }
                         jumpToPlayer(hit)
                       }),
-                    })) : sidebarToggleButton(view),
+                    })),
                   ]),
                   ui.row({ gap: 8, align: "center" }, [
                     tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
