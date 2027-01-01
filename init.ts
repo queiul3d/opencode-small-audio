@@ -573,9 +573,25 @@ export default plugin.defineWindow((ctx) => {
     currentSlice = null
     try { Process.RunAsync({ program: "rm", args: ["-f", p], timeout: 10 }).catch(() => {}) } catch (err) {}
   }
+  // Sweep leftover slice files from crashed/closed sessions. Only older than
+  // 30 min so a slice still playing in another window is not removed.
+  let staleCleaned = false
+  async function cleanupStaleSlices(force) {
+    if (staleCleaned && !force) return
+    const dir = sliceTempDir()
+    if (!dir) return
+    staleCleaned = true
+    try {
+      await runProcess("find", [dir, "-type", "f", "-name", "seek-*.flac", "-mmin", "+30", "-delete"], 20)
+      dbg("stale slice cleanup done " + dir)
+    } catch (err) {}
+  }
+  spawn(() => cleanupStaleSlices(false))
+
   async function makeSliceFile(src, offset) {
     const dir = sliceTempDir()
     if (!dir) return null
+    void cleanupStaleSlices(false)
     await runProcess("mkdir", ["-p", dir], 15)
     sliceSeq++
     const out = dir + "/seek-" + Date.now().toString(36) + "-" + sliceSeq + ".flac"
@@ -769,6 +785,7 @@ export default plugin.defineWindow((ctx) => {
   function ensureLibrary(dir) {
     if (!dir || libLoading) return
     if (libDir === dir && libFiles.length) return
+    void cleanupStaleSlices(false)
     libLoading = true
     spawn(async () => {
       try {
