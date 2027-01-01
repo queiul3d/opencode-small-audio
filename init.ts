@@ -123,6 +123,8 @@ export default plugin.defineWindow((ctx) => {
   const TabsSvc = ctx.GetService("Tabs")
   const DialogSvc = ctx.GetService("Dialog")
   const LayoutSvc = ctx.GetService("Layout")
+  const StoreSvc = ctx.GetService("Store")
+  const favStore = StoreSvc.Value("favorites", [])
   const metaBySrc = new Map() // src -> parsed item (with artist/lyrics/etc)
   const ConsoleSvc = ctx.GetService("Console")
   const changed = ctx.CreateSignal()
@@ -170,6 +172,41 @@ export default plugin.defineWindow((ctx) => {
   function tip(text, node) {
     return ui.tooltip({ side: "bottom" }, [node, ui.text(text, { size: 12 })])
   }
+
+  // Favorites: persistent store of {src,label} snapshots.
+  function favList() {
+    try {
+      const v = favStore.Get()
+      return Array.isArray(v) ? v : []
+    } catch (err) { return [] }
+  }
+  function isFav(src) {
+    return favList().some((f) => f && f.src === src)
+  }
+  function toggleFav(item) {
+    const cur = favList()
+    const exists = cur.some((f) => f && f.src === item.src)
+    const next = exists
+      ? cur.filter((f) => !f || f.src !== item.src)
+      : [...cur, { src: item.src, label: item.label || basename(item.src) }]
+    try { favStore.Set(next) } catch (err) { ConsoleSvc.Error("small-audio: save favorites failed: " + String(err)) }
+    fire()
+  }
+  function starButton(view, item) {
+    const fav = isFav(item.src)
+    return tip(
+      fav ? "Remove from favorites" : "Add to favorites",
+      ui.iconButton({
+        icon: fav ? "star-filled" : "star",
+        label: fav ? "Remove from favorites" : "Add to favorites",
+        size: "small",
+        variant: fav ? "primary" : "ghost-muted",
+        pressed: fav,
+        onPress: view.Handler(() => toggleFav(item)),
+      }),
+    )
+  }
+  try { favStore.Changed.Connect(() => fire()) } catch (err) {}
 
   function spawn(fn) {
     if (typeof task !== "undefined" && task && typeof task.spawn === "function") task.spawn(fn)
@@ -473,6 +510,7 @@ export default plugin.defineWindow((ctx) => {
     libFiles = libFiles.filter((f) => f.src !== item.src)
     if (S.playlist === items) S.playlist = libFiles
     metaBySrc.delete(item.src)
+    try { favStore.Set(favList().filter((f) => !f || f.src !== item.src)) } catch (err) {}
     if (S.src === item.src) stop()
     fire()
   }
@@ -614,6 +652,7 @@ export default plugin.defineWindow((ctx) => {
       changed.Version(), S.status, S.src, Math.floor(pos), Math.floor(dur),
       Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0,
       flashing ? "flash:" + S.flashSrc + ":" + S.flashTick : "",
+      "fav" + favStore.Version(),
       items.map((i) => i.src + ":" + Math.floor(durations.get(i.src) || 0)).join(","),
     ].join("|")
 
@@ -654,6 +693,7 @@ export default plugin.defineWindow((ctx) => {
             ]),
             ui.row({ gap: 8, align: "center" }, [
               ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
+              starButton(view, item),
               tip(
                 "Details & lyrics · " + item.label,
                 ui.iconButton({
@@ -840,7 +880,7 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version()].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
@@ -882,6 +922,7 @@ export default plugin.defineWindow((ctx) => {
               ]),
               ui.row({ gap: 8, align: "center" }, [
                 ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
+                starButton(view, item),
                 tip(
                   "Details & lyrics · " + item.label,
                   ui.iconButton({
@@ -932,17 +973,23 @@ export default plugin.defineWindow((ctx) => {
               rowFor(pinnedItem, 0, [pinnedItem], false),
             ]
           : []
+        const favItems = favList().map((f) => ({ label: f.label || basename(f.src), src: f.src }))
+        const favRows = favItems.map((item, i) => rowFor(item, i, favItems, true))
+        const favSection = favRows.length
+          ? [ui.text("FAVORITES", { size: 11, weight: "semibold", color: "text-weak", tracking: 1 }), ...favRows]
+          : []
         if (!items.length) {
           return ui.col({ gap: 8, pad: 12, w: "full", h: "full" }, [
             header,
             ...pinnedSection,
+            ...favSection,
             ui.text(libLoading ? "Scanning workspace…" : "No audio files found in this workspace.", { size: 12, color: "text-weak" }),
           ])
         }
         return ui.col({ gap: 6, pad: 10, w: "full", h: "full" }, [
           header,
           ...pinnedSection,
-          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, rows),
+          ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, [...favSection, ...rows]),
         ])
       })
     },

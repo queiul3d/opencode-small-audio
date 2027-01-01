@@ -1,7 +1,10 @@
 id = "small-audio"
 name = "Small Audio"
-version = "1.7.5"
+version = "1.8.0"
 contract = "1.23"
 entry = "init.ts"
 capabilities = ["process"]
 description = "Render an ```audio fenced block (or open an audio file) as a compact player: play/pause, prev/next, seek, volume/mute, loop, autoplay-next."
+
+[[stores]]
+name = "favorites"
