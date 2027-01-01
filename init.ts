@@ -881,7 +881,7 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const dir = props && props.directory ? props.directory : null
       ensureLibrary(dir)
-      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : ""].join("|")
+      const key = ["library", changed.Version(), dir || "", libDir === dir ? "ok" : "", libLoading ? 1 : 0, S.src || "", libFiles.length, "fav" + favStore.Version(), libFavOnly ? "favonly" : "", Math.floor(S.status === "playing" ? clockPos() : S.position), Math.floor(S.duration || 0), Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0, S.index, S.playlist.length].join("|")
       return view.Memo("library", key, () => {
         const items = libFiles
         const header = ui.row({ gap: 8, align: "center", w: "full", justify: "between" }, [
@@ -997,6 +997,71 @@ export default plugin.defineWindow((ctx) => {
         const favSection = favRows.length
           ? [ui.text("FAVORITES", { size: 11, weight: "semibold", color: "text-weak", tracking: 1 }), ...favRows]
           : []
+        // Bottom control bar: full transport controls, pinned below the
+        // scrolling list. Shown only when a track is loaded.
+        const panelSessionId = props && props.sessionId ? props.sessionId : undefined
+        const barFound = S.src ? locateSrc(S.src, S.label, panelSessionId) : null
+        const barPos = S.status === "playing" ? clockPos() : S.position
+        const barDur = S.duration || (S.src ? durations.get(S.src) : 0) || 0
+        const barPlayInfo = S.status === "playing" ? "Pause" : S.status === "paused" ? "Resume" : "Play"
+        const bottomBar = S.src
+          ? [
+              ui.frame({ direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 }, [
+                ui.row({ gap: 8, align: "center", w: "full" }, [
+                  ui.slider({
+                    key: "bar-seek",
+                    grow: 1,
+                    value: S.scrubbing ? S.scrubPos : barPos,
+                    min: 0,
+                    max: Math.max(barDur, 0.001),
+                    step: 1,
+                    disabled: !barDur,
+                    onChange: view.Handler((ev) => {
+                      if (!ev || typeof ev.numberValue !== "number") return
+                      if (ev.committed === false) { S.scrubbing = true; S.scrubPos = ev.numberValue; fire() }
+                      else seekTo(ev.numberValue)
+                    }),
+                  }),
+                  ui.text(fmt(barPos) + " / " + fmt(barDur), { size: 12, tabular: true, color: "text-weak" }),
+                ]),
+                ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
+                  ui.row({ gap: 8, align: "center" }, [
+                    tip(barPlayInfo + (S.label ? " · " + S.label : ""), ui.iconButton({
+                      icon: S.status === "playing" ? "pause" : "play", label: barPlayInfo, size: "small", variant: "ghost",
+                      pressed: S.status === "playing", disabled: S.status === "loading",
+                      onPress: view.Handler(() => playPauseCurrent()),
+                    })),
+                    tip("Prev", ui.iconButton({ icon: "arrow-left", label: "Prev", size: "small", variant: "ghost", disabled: S.playlist.length < 2, onPress: view.Handler(() => playAt(S.index - 1, S.playlist)) })),
+                    tip("Next", ui.iconButton({ icon: "arrow-right", label: "Next", size: "small", variant: "ghost", disabled: S.playlist.length < 2, onPress: view.Handler(() => playAt(S.index + 1, S.playlist)) })),
+                    tip("Stop", ui.iconButton({ icon: "stop", label: "Stop", size: "small", variant: "ghost", disabled: !(S.status === "playing" || S.status === "paused"), onPress: view.Handler(() => stop()) })),
+                    tip("Show player · " + S.label, ui.iconButton({
+                      icon: "arrow-up-right", label: "Show player", size: "small", variant: "ghost", disabled: !barFound,
+                      onPress: view.Handler(() => {
+                        const hit = locateSrc(S.src, S.label, panelSessionId)
+                        if (!hit) { ConsoleSvc.Error("small-audio: jump-to-player: no message found for " + S.src); return }
+                        jumpToPlayer(hit)
+                      }),
+                    })),
+                  ]),
+                  ui.row({ gap: 8, align: "center" }, [
+                    tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
+                    ...(S.playlist.length > 1 ? [tip(S.autoplay ? "Auto-next: on" : "Auto-next: off", ui.iconButton({ icon: "chevron-double-right", label: "Auto-next", size: "small", variant: S.autoplay ? "primary" : "ghost", pressed: S.autoplay, onPress: view.Handler(() => { S.autoplay = !S.autoplay; fire() }) }))] : []),
+                    tip(S.muted ? "Unmute" : "Mute", ui.iconButton({ icon: S.muted ? "volume-off" : "volume-on", label: S.muted ? "Unmute" : "Mute", size: "small", variant: "ghost", pressed: S.muted, onPress: view.Handler(() => toggleMute()) })),
+                    ui.slider({
+                      key: "bar-volume", w: 90,
+                      value: Math.round((S.muted ? 0 : S.volume) * 100),
+                      min: 0, max: 100, step: 1, size: "small",
+                      onChange: view.Handler((ev) => {
+                        if (ev && typeof ev.numberValue !== "number") return
+                        setVolume(ev.numberValue / 100)
+                      }),
+                    }),
+                  ]),
+                ]),
+                ...(S.status === "error" ? [ui.text(S.error || "playback failed", { size: 12, color: "status-danger" })] : []),
+              ]),
+            ]
+          : []
         const visibleItems = libFavOnly ? favItems : items
         const visibleRows = visibleItems.map((item, i) => rowFor(item, i, visibleItems, true))
         if (!visibleItems.length) {
@@ -1010,12 +1075,15 @@ export default plugin.defineWindow((ctx) => {
                 : "No audio files found in this workspace.",
               { size: 12, color: "text-weak" },
             ),
+            ui.box({ grow: 1 }, []),
+            ...bottomBar,
           ])
         }
         return ui.col({ gap: 6, pad: 10, w: "full", h: "full" }, [
           header,
           ...pinnedSection,
           ui.col({ gap: 6, w: "full", grow: 1, shrink: true, minH: 0, scrollY: true }, [...(libFavOnly ? [] : favSection), ...visibleRows]),
+          ...bottomBar,
         ])
       })
     },
