@@ -1,0 +1,799 @@
+import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
+
+// ```audio block: one track per line (plain path/URL or ![label](src)).
+// Optional directives: `# loop` and `# autoplay` (advance to the next track).
+// Per-track info for the details dialog: `@artist/@album/@genre/@mood/
+// @year/@bpm/@key/@notes value` lines after a track attach to it, and
+// `@lyrics` starts a lyrics section (following lines until the next
+// `@directive` or track line) attached to the preceding track.
+// Also mounts as a file viewer for audio files. Playback is one clip at a
+// time (the host Audio service owns a single active clip per plugin), so
+// every player in the window drives the same transport.
+//
+// Seek: uses the host's native Audio.Seek when Position() actually answers;
+// otherwise restarts playback from an ffmpeg slice (`ffmpeg -ss t -i src`),
+// so seeking works on hosts without the 1.23 seek API. Position is tracked
+// with our own clock (corrected by Audio.Position() when available) and
+// durations are probed with afinfo/ffprobe, because the host reports
+// duration 0 for clips started from bytes on some builds.
+const MIME = {
+  flac: "audio/flac",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+}
+const MAX_BYTES = 32 * 1024 * 1024
+
+function extOf(src) {
+  const m = String(src).split(/[?#]/)[0].match(/\.([a-z0-9]+)$/i)
+  return m ? m[1].toLowerCase() : ""
+}
+
+function basename(src) {
+  const parts = String(src).split("/").filter(Boolean)
+  return parts.length ? parts[parts.length - 1] : String(src)
+}
+
+function fmt(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0
+  const s = Math.floor(sec)
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")
+}
+
+const AUDIO_EXT = /\.(flac|mp3|wav|ogg|m4a|aac)(\?.*)?$/i
+const META_KEYS = ["artist", "album", "genre", "mood", "year", "notes", "bpm", "key"]
+
+function parse(code) {
+  const items = []
+  let loop = false
+  let autoplay = false
+  let cur = null
+  let inLyrics = false
+  const isTrackLine = (line) =>
+    /^!\[.*\]\(.+\)$/.test(line) || AUDIO_EXT.test(line) || /^https?:\/\/\S+$/.test(line)
+
+  for (const raw of String(code).split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) {
+      if (inLyrics && cur) cur.lyricsLines.push("")
+      continue
+    }
+    if (line.startsWith("@")) {
+      const m = line.slice(1).trim().match(/^([a-zA-Z-]+)\s*:?\s*(.*)$/)
+      if (m) {
+        const key = m[1].toLowerCase()
+        const val = m[2] || ""
+        if (key === "lyrics") {
+          inLyrics = true
+          if (cur) {
+            cur.lyricsLines = cur.lyricsLines || []
+            if (val) cur.lyricsLines.push(val)
+          }
+          continue
+        }
+        inLyrics = false
+        if (cur && META_KEYS.includes(key)) cur[key] = val
+        continue
+      }
+    }
+    if (inLyrics && cur && !isTrackLine(line)) {
+      cur.lyricsLines.push(line)
+      continue
+    }
+    inLyrics = false
+    if (/^#\s*loop\b/i.test(line)) { loop = true; continue }
+    if (/^#\s*autoplay\b/i.test(line)) { autoplay = true; continue }
+    if (line.startsWith("#")) continue
+    const md = line.match(/^!\[([^\]]*)\]\((.+)\)$/)
+    if (md) cur = { label: md[1] || basename(md[2]), src: md[2].trim(), lyricsLines: [] }
+    else cur = { label: basename(line), src: line, lyricsLines: [] }
+    items.push(cur)
+  }
+  for (const it of items) {
+    const lyr = (it.lyricsLines || []).join("\n").trim()
+    it.lyrics = lyr || null
+    delete it.lyricsLines
+  }
+  return { items, loop, autoplay }
+}
+
+export default plugin.defineWindow((ctx) => {
+  const Audio = ctx.GetService("Audio")
+  const Process = ctx.GetService("Process")
+  const TimelineSvc = ctx.GetService("Timeline")
+  const SessionsSvc = ctx.GetService("Sessions")
+  const TabsSvc = ctx.GetService("Tabs")
+  const DialogSvc = ctx.GetService("Dialog")
+  const metaBySrc = new Map() // src -> parsed item (with artist/lyrics/etc)
+  const ConsoleSvc = ctx.GetService("Console")
+  const changed = ctx.CreateSignal()
+
+  // Singleton transport state shared by every player in this window.
+  const S = {
+    status: "idle", // idle | loading | playing | paused | stopped | ended | error
+    src: null,
+    label: "",
+    originSessionId: null, // session where the current track was started
+    originServer: null,
+    flashSrc: null,   // src to temporarily highlight in its player block
+    flashUntil: 0,
+    flashTick: 0,
+    volume: 0.8,
+    muted: false,
+    prevVolume: 0.8,
+    loop: false,
+    autoplay: false,
+    position: 0,      // seconds, for the current clip segment
+    offset: 0,        // segment start within the full track
+    segStart: 0,      // Date.now() when the segment started/resumed
+    duration: 0,      // full-track duration, probed
+    scrubbing: false,
+    scrubPos: 0,
+    error: null,
+    playlist: [],
+    index: -1,
+    gen: 0,
+  }
+
+  const hasNativeSeek = typeof Audio.Position === "function" && typeof Audio.Seek === "function"
+  const durations = new Map() // src -> seconds (0 until probed)
+  // NOTE: no audio byte cache. Each FLAC is 10-25 MiB and the plugin VM is
+  // capped at 64 MiB; caching played tracks exhausts it within a few plays.
+  // Bytes live only in the current playback closure and are freed on end.
+
+  function fire() { changed.Fire() }
+
+  function safe(fn) {
+    try { fn() } catch (err) { ConsoleSvc.Error("small-audio: " + String(err)) }
+  }
+
+  // Wrap a control in a hover tooltip showing its info text.
+  function tip(text, node) {
+    return ui.tooltip({ side: "bottom" }, [node, ui.text(text, { size: 12 })])
+  }
+
+  function spawn(fn) {
+    if (typeof task !== "undefined" && task && typeof task.spawn === "function") task.spawn(fn)
+    else void fn()
+  }
+
+  function clockPos() {
+    if (S.status === "playing") {
+      const p = S.offset + (Date.now() - S.segStart) / 1000
+      return S.duration ? Math.min(p, S.duration) : p
+    }
+    return S.position
+  }
+
+  // Drives the seek bar/clock while playing.
+  let lastSec = -1
+  if (typeof task !== "undefined" && task && typeof task.spawn === "function" && typeof task.wait === "function") {
+    task.spawn(async () => {
+      for (;;) {
+        try { await task.wait(0.25) } catch (err) { break }
+        if (S.status !== "playing") { lastSec = -1; continue }
+        if (hasNativeSeek) {
+          let p = null
+          try { p = Audio.Position() } catch (err) { p = null }
+          if (p && p.duration) {
+            S.duration = p.duration
+            S.position = p.time || 0
+            S.offset = S.position
+            S.segStart = Date.now()
+          } else {
+            S.position = clockPos()
+          }
+        } else {
+          S.position = clockPos()
+        }
+        const sec = Math.floor(S.scrubbing ? S.scrubPos : S.position)
+        if (sec !== lastSec) { lastSec = sec; fire() }
+      }
+    })
+  }
+
+  async function runProcess(program, args, timeout, asBytes) {
+    const spec = { program, args, timeout: timeout || 60 }
+    if (asBytes) spec.encoding = "bytes"
+    const out = await Process.RunAsync(spec)
+    if (!out.ok) throw new Error(String(out.stderr || out.error || program + " failed").trim().slice(0, 300))
+    return out
+  }
+
+  function probeDuration(src) {
+    if (durations.has(src)) return durations.get(src) || 0
+    durations.set(src, 0)
+    spawn(async () => {
+      let d = 0
+      try {
+        if (/^https?:\/\//i.test(src)) {
+          const ff = await runProcess("ffprobe", ["-v", "error", "-show_entries", "stream=duration", "-of", "csv=p=0", src], 30)
+          d = parseFloat(String(ff.stdout || "")) || 0
+        } else {
+          try {
+            const ai = await runProcess("afinfo", [src], 30)
+            const m = String(ai.stdout || "").match(/estimated duration:\s*([\d.]+)\s*sec/i)
+            if (m) d = parseFloat(m[1]) || 0
+          } catch (err) {}
+          if (!d) {
+            const ff = await runProcess("ffprobe", ["-v", "error", "-show_entries", "stream=duration", "-of", "csv=p=0", src], 30)
+            d = parseFloat(String(ff.stdout || "")) || 0
+          }
+        }
+      } catch (err) {
+        ConsoleSvc.Error(`small-audio: duration probe failed for ${src}: ${err}`)
+      }
+      if (d > 0) {
+        durations.set(src, d)
+        if (S.src === src) S.duration = d
+        fire()
+      }
+    })
+    return 0
+  }
+
+  async function fullBytes(src) {
+    const out = await runProcess("cat", [src], 30, true)
+    return out.stdoutBytes
+  }
+
+  async function sliceBytes(src, offset) {
+    const out = await runProcess("ffmpeg", ["-v", "error", "-ss", String(offset), "-i", src, "-f", "flac", "-"], 120, true)
+    return out.stdoutBytes
+  }
+
+  function playAt(index, playlist) {
+    if (playlist) S.playlist = playlist
+    if (!S.playlist.length) return
+    const i = ((index % S.playlist.length) + S.playlist.length) % S.playlist.length
+    S.index = i
+    startTrack(S.playlist[i].src, S.playlist[i].label, 0, false)
+  }
+
+  // opts: { offset: seconds into the track, paused: start paused }
+  function startTrack(src, label, offset, paused) {
+    const myGen = ++S.gen
+    if (src !== S.src) {
+      // Remember which tab/session this track belongs to (the routed
+      // session at click time is the one showing its player block), so the
+      // header jump button can find it from any other tab.
+      try {
+        const routed = SessionsSvc.Routed()
+        if (routed && routed.id) {
+          S.originSessionId = routed.id
+          S.originServer = routed.serverId || null
+        }
+      } catch (err) {}
+    }
+    S.src = src
+    S.label = label || basename(src)
+    S.status = "loading"
+    S.error = null
+    S.offset = offset || 0
+    S.position = S.offset
+    S.duration = durations.get(src) || 0
+    S.segStart = Date.now()
+    S.scrubbing = false
+    lastSec = -1
+    probeDuration(src)
+    fire()
+    safe(() => Audio.Stop())
+
+    const run = async () => {
+      let completed = false
+      try {
+        const gain = S.muted ? 0 : S.volume
+        if (/^https?:\/\//i.test(src) && !offset) {
+          S.status = "playing"; S.segStart = Date.now(); fire()
+          completed = await Audio.PlayFileAsync(src, { volume: gain })
+        } else {
+          let bytes = null
+          try {
+            bytes = offset > 0 ? await sliceBytes(src, offset) : await fullBytes(src)
+          } catch (err) {
+            ConsoleSvc.Error(`small-audio: reading ${src} failed: ${err}; trying file playback`)
+          }
+          if (myGen !== S.gen) return
+          if (bytes && bytes.length && bytes.length <= MAX_BYTES) {
+            S.status = "playing"; S.segStart = Date.now(); fire()
+            const promise = Audio.PlayBytesAsync(bytes, offset > 0 ? "audio/flac" : (MIME[extOf(src)] || "audio/flac"), { volume: gain })
+            if (paused && myGen === S.gen) {
+              safe(() => Audio.Pause())
+              S.status = "paused"; S.position = S.offset; fire()
+              // The player may not be ready for the first Pause; re-apply it.
+              spawn(async () => {
+                if (typeof task !== "undefined" && task && typeof task.wait === "function") {
+                  try { await task.wait(0.35) } catch (err) {}
+                }
+                if (myGen === S.gen && S.status === "paused") safe(() => Audio.Pause())
+              })
+            }
+            completed = await promise
+          } else if (!offset && !/^https?:\/\//i.test(src)) {
+            S.status = "playing"; S.segStart = Date.now(); fire()
+            completed = await Audio.PlayFileAsync(src, { volume: gain })
+          }
+        }
+      } catch (err) {
+        if (myGen !== S.gen) return
+        S.status = "error"; S.error = String(err); fire()
+        return
+      }
+      if (myGen !== S.gen) return
+      if (S.status !== "playing" && S.status !== "paused") return
+      if (S.duration) S.position = S.duration
+      if (S.loop) { playAt(S.index, S.playlist); return }
+      S.status = "ended"; fire()
+      if (S.autoplay && S.playlist.length > 1 && S.index >= 0 && S.index < S.playlist.length - 1) {
+        playAt(S.index + 1, S.playlist)
+      }
+    }
+    spawn(run)
+  }
+
+  function pause() {
+    if (S.status !== "playing") return
+    S.position = clockPos()
+    safe(() => Audio.Pause())
+    S.status = "paused"
+    fire()
+  }
+
+  function resume() {
+    if (S.status !== "paused") return
+    S.offset = S.position
+    S.segStart = Date.now()
+    safe(() => Audio.Resume())
+    S.status = "playing"
+    fire()
+  }
+
+  function playPauseCurrent() {
+    if (S.status === "playing") pause()
+    else if (S.status === "paused") resume()
+    else if (S.src) startTrack(S.src, S.label, 0, false)
+    else if (S.playlist.length) playAt(0, S.playlist)
+  }
+
+  function stop() {
+    S.gen++
+    safe(() => Audio.Stop())
+    S.status = "stopped"
+    S.position = 0; S.offset = 0
+    lastSec = -1
+    fire()
+  }
+
+  function seekTo(sec) {
+    if (!S.src || !S.duration) return
+    const t = Math.max(0, Math.min(S.duration - 0.05, sec))
+    S.scrubbing = false
+    // Fast path: native seek, but only when Position() proves it works.
+    if (hasNativeSeek && (S.status === "playing" || S.status === "paused")) {
+      let p = null
+      try { p = Audio.Position() } catch (err) { p = null }
+      if (p && p.duration) {
+        S.duration = p.duration
+        try {
+          Audio.Seek(t)
+          S.offset = t; S.position = t; S.segStart = Date.now(); lastSec = Math.floor(t)
+          fire()
+          return
+        } catch (err) { /* fall through to slice seek */ }
+      }
+    }
+    const wasPaused = S.status === "paused" || S.status === "stopped" || S.status === "ended" || S.status === "idle"
+    startTrack(S.src, S.label, t, wasPaused)
+  }
+
+  // src -> { sessionId, messageId, server } of the turn whose ```audio
+  // block contains this track, so the header button can jump back to the
+  // full player even from a different tab. Searches, in order: the session
+  // the track was started from, the calling session, all OPEN TABS, then
+  // other known sessions as a last resort.
+  const msgBySrc = new Map()
+  function locateSrc(src, label, preferredSessionId) {
+    if (!src) return null
+    if (msgBySrc.has(src)) return msgBySrc.get(src)
+    const needles = [src, basename(src), label || ""].filter(Boolean)
+    const candidates = [] // { sessionId, server }
+    const seen = new Set()
+    const add = (sessionId, server) => {
+      if (!sessionId || seen.has(sessionId)) return
+      seen.add(sessionId)
+      candidates.push({ sessionId, server: server || null })
+    }
+    add(S.originSessionId, S.originServer)
+    add(preferredSessionId, null)
+    try {
+      const routed = SessionsSvc.Routed()
+      if (routed && routed.id) add(routed.id, routed.serverId || null)
+    } catch (err) {}
+    try {
+      for (const tab of TabsSvc.List() || []) {
+        if (tab && tab.sessionId) add(tab.sessionId, tab.server || null)
+      }
+    } catch (err) {}
+
+    const search = (sessionId, server) => {
+      try {
+        const turns = TimelineSvc.Turns(sessionId) || []
+        for (let i = turns.length - 1; i >= 0; i--) {
+          const t = turns[i]
+          if (t && t.messageId && t.text && needles.some((n) => t.text.includes(n))) {
+            return { sessionId, messageId: t.messageId, server: server || null }
+          }
+        }
+      } catch (err) {}
+      return null
+    }
+
+    for (const c of candidates) {
+      const hit = search(c.sessionId, c.server)
+      if (hit) { msgBySrc.set(src, hit); return hit }
+    }
+    // Last resort: other known sessions (e.g. its tab was closed).
+    try {
+      let all = []
+      try { all = SessionsSvc.List({ server: "*" }) || [] } catch (err) { all = SessionsSvc.List() || [] }
+      let tried = 0
+      for (const s of all) {
+        if (!s || !s.id || seen.has(s.id) || tried >= 30) continue
+        tried++
+        const hit = search(s.id, s.serverId || null)
+        if (hit) { msgBySrc.set(src, hit); return hit }
+      }
+    } catch (err) {}
+    return null
+  }
+
+  // Briefly blink-highlight the current song's row in its player block,
+  // so after jumping back the eye lands on the track, not the message text.
+  function flashCurrent() {
+    if (!S.src) return
+    S.flashSrc = S.src
+    S.flashUntil = Date.now() + 600
+    S.flashTick++
+    fire()
+    spawn(async () => {
+      while (Date.now() < S.flashUntil) {
+        if (typeof task !== "undefined" && task && typeof task.wait === "function") {
+          try { await task.wait(0.25) } catch (err) { break }
+        } else break
+        S.flashTick++
+        fire()
+      }
+      S.flashTick++
+      fire()
+    })
+  }
+
+  function jumpToPlayer(found) {
+    if (!found) return
+    const tryScroll = () => {
+      try { return TimelineSvc.ScrollToMessage(found.sessionId, found.messageId, { highlight: true }) }
+      catch (err) { ConsoleSvc.Error("small-audio: ScrollToMessage threw: " + String(err)); return false }
+    }
+    if (tryScroll()) { flashCurrent(); return }
+    // Not routed yet: focus its tab (or reopen it), then retry once.
+    spawn(async () => {
+      try {
+        const tabs = TabsSvc.List() || []
+        const tab = tabs.find((t) => t.sessionId === found.sessionId && (!found.server || !t.server || t.server === found.server))
+        if (tab) TabsSvc.Focus(tab.id)
+        else TabsSvc.Open({ sessionId: found.sessionId, server: found.server || undefined, focus: true })
+      } catch (err) {}
+      if (typeof task !== "undefined" && task && typeof task.wait === "function") {
+        try { await task.wait(0.35) } catch (err) {}
+      }
+      if (!tryScroll()) {
+        ConsoleSvc.Error(`small-audio: jump to player failed (${found.sessionId}/${found.messageId})`)
+      } else {
+        flashCurrent()
+      }
+    })
+  }
+
+  function setVolume(v) {
+    S.volume = Math.max(0, Math.min(1, v))
+    if (S.volume > 0) { S.muted = false; S.prevVolume = S.volume }
+    safe(() => Audio.SetVolume(S.muted ? 0 : S.volume))
+    fire()
+  }
+
+  function toggleMute() {
+    if (S.muted) { S.muted = false; S.volume = S.prevVolume || 0.8 }
+    else { S.prevVolume = S.volume; S.muted = true }
+    safe(() => Audio.SetVolume(S.muted ? 0 : S.volume))
+    fire()
+  }
+
+  function renderPlayer(view, items, opts) {
+    const o = opts || {}
+    if (o.loop) S.loop = true
+    if (o.autoplay) S.autoplay = true
+    if (items.length) S.playlist = items
+    for (const it of items) { probeDuration(it.src); metaBySrc.set(it.src, it) }
+
+    const curIdx = items.findIndex((it) => it.src === S.src)
+    const pos = S.scrubbing ? S.scrubPos : (S.status === "playing" ? clockPos() : S.position)
+    const dur = S.duration || durations.get(S.src) || 0
+    const flashing = !!(S.flashSrc && Date.now() < S.flashUntil)
+    const memoKey = [
+      changed.Version(), S.status, S.src, Math.floor(pos), Math.floor(dur),
+      Math.round(S.volume * 100), S.muted ? 1 : 0, S.loop ? 1 : 0, S.autoplay ? 1 : 0,
+      flashing ? "flash:" + S.flashSrc + ":" + S.flashTick : "",
+      items.map((i) => i.src + ":" + Math.floor(durations.get(i.src) || 0)).join(","),
+    ].join("|")
+
+    return view.Memo("audio-player", memoKey, () => {
+      const trackRows = items.map((item, i) => {
+        const current = item.src === S.src
+        const isFlash = flashing && S.flashSrc === item.src
+        const d = durations.get(item.src) || 0
+        const base = item.label
+        // Glyph pinned at the row's left edge (as its own element, not part
+        // of the centered button label), with a spacer keeping titles aligned.
+        const glyph = isFlash
+          ? ui.text("★", { size: 13, weight: "semibold" })
+          : current && S.status === "playing"
+            ? ui.icon("pause", { size: 12 })
+            : current && S.status === "paused"
+              ? ui.icon("play", { size: 12 })
+              : ui.box({ w: 14, h: 12 }, [])
+        // Full-width row: `selected` paints the background across the whole
+        // row for the current song. Glyph pinned left, a matching spacer on
+        // the right keeps the label centered as before.
+        return ui.frame(
+          {
+            direction: "row", align: "center", justify: "between", w: "full", radius: 6, px: 8, py: 8,
+            hover: "surface-2", press: "surface-2",
+            selected: isFlash ? S.flashTick % 2 === 0 : current,
+            onPress: view.Handler(() => {
+              S.playlist = items
+              if (current && S.status === "playing") pause()
+              else if (current && S.status === "paused") resume()
+              else { S.index = i; startTrack(item.src, item.label, 0, false) }
+            }),
+          },
+          [
+            ui.row({ gap: 8, align: "center" }, [
+              glyph,
+              ui.text(base, { size: 13, weight: current ? "semibold" : undefined, color: current ? undefined : "text-weak" }),
+            ]),
+            ui.row({ gap: 8, align: "center" }, [
+              ...(d ? [ui.text(fmt(d), { size: 12, tabular: true, color: current ? undefined : "text-weak" })] : []),
+              tip(
+                "Details & lyrics · " + item.label,
+                ui.iconButton({
+                  icon: "info",
+                  label: "Details & lyrics",
+                  size: "small",
+                  variant: "ghost-muted",
+                  onPress: view.Handler(() => DialogSvc.Open("details", { src: item.src })),
+                }),
+              ),
+            ]),
+          ],
+        )
+      })
+
+      const playInfo = S.status === "playing" ? "Pause" : S.status === "paused" ? "Resume" : "Play"
+      const detailItem =
+        (S.src && items.find((it) => it.src === S.src)) || items[0] || null
+      const baseIdx = curIdx < 0 ? 0 : curIdx
+      const prevItem = items.length > 1 ? items[(baseIdx - 1 + items.length) % items.length] : null
+      const nextItem = items.length > 1 ? items[(baseIdx + 1) % items.length] : null
+
+      const statusBit =
+        S.status === "error" ? "⚠ " + (S.error || "playback failed")
+        : S.status === "loading" ? "loading…"
+        : S.status === "ended" ? "ended"
+        : S.status === "stopped" ? "stopped"
+        : ""
+
+      return ui.frame(
+        { direction: "col", w: "full", gap: 8, pad: 10, fill: "surface-1", radius: 10 },
+        [
+          ui.row({ gap: 8, align: "center" }, [
+            ui.text(S.src ? S.label : items[0].label, { size: 13, weight: "semibold" }),
+            ...(statusBit ? [ui.text(statusBit, { size: 11, color: S.status === "error" ? "status-danger" : "text-weak" })] : []),
+          ]),
+          ui.col({ gap: 2 }, trackRows),
+          ui.slider({
+            key: "seek",
+            value: pos,
+            min: 0,
+            max: Math.max(dur, 0.001),
+            step: 1,
+            disabled: !dur || !S.src,
+            onChange: view.Handler((ev) => {
+              if (!ev || typeof ev.numberValue !== "number") return
+              if (ev.committed === false) {
+                S.scrubbing = true; S.scrubPos = ev.numberValue; fire()
+              } else {
+                seekTo(ev.numberValue)
+              }
+            }),
+          }),
+          ui.row({ gap: 8, align: "center", wrap: true, w: "full", justify: "between" }, [
+            ui.row({ gap: 8, align: "center" }, [
+              ui.text(fmt(pos) + " / " + fmt(dur), { size: 12, color: "text-weak" }),
+              tip(playInfo + (S.label ? " · " + S.label : ""), ui.iconButton({
+                icon: S.status === "playing" ? "pause" : "play",
+                label: playInfo,
+                size: "small",
+                variant: "ghost",
+                onPress: view.Handler(() => {
+                  S.playlist = items
+                  if (S.src && items.some((it) => it.src === S.src)) playPauseCurrent()
+                  else playAt(Math.max(curIdx, 0), items)
+                }),
+              })),
+              tip(prevItem ? "Prev · " + prevItem.label : "Prev", ui.iconButton({ icon: "arrow-left", label: "Prev", size: "small", variant: "ghost", disabled: items.length < 2, onPress: view.Handler(() => playAt((curIdx < 0 ? 0 : curIdx) - 1, items)) })),
+              tip(nextItem ? "Next · " + nextItem.label : "Next", ui.iconButton({ icon: "arrow-right", label: "Next", size: "small", variant: "ghost", disabled: items.length < 2, onPress: view.Handler(() => playAt((curIdx < 0 ? -1 : curIdx) + 1, items)) })),
+              tip("Stop", ui.iconButton({ icon: "stop", label: "Stop", size: "small", variant: "ghost", disabled: !(S.status === "playing" || S.status === "paused"), onPress: view.Handler(() => stop()) })),
+            ]),
+            ui.row({ gap: 8, align: "center" }, [
+              tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
+              ...(items.length > 1 ? [tip(S.autoplay ? "Auto-next: on" : "Auto-next: off", ui.iconButton({ icon: "chevron-double-right", label: "Auto-next", size: "small", variant: S.autoplay ? "primary" : "ghost", pressed: S.autoplay, onPress: view.Handler(() => { S.autoplay = !S.autoplay; fire() }) }))] : []),
+              tip(S.muted ? "Unmute" : "Mute", ui.iconButton({ icon: S.muted ? "volume-off" : "volume-on", label: S.muted ? "Unmute" : "Mute", size: "small", variant: "ghost", pressed: S.muted, onPress: view.Handler(() => toggleMute()) })),
+              ui.slider({
+                key: "volume",
+                w: 90,
+                value: Math.round((S.muted ? 0 : S.volume) * 100),
+                min: 0, max: 100, step: 1, size: "small",
+                onChange: view.Handler((ev) => {
+                  if (ev && typeof ev.numberValue === "number") setVolume(ev.numberValue / 100)
+                }),
+              }),
+            ]),
+          ]),
+          ...(S.status === "error" ? [ui.text(S.error || "playback failed", { size: 12, color: "status-danger" })] : []),
+        ],
+      )
+    })
+  }
+
+  // Song details & lyrics dialog, opened from the player's right-edge
+  // info button. Data comes from `@artist/@genre/@lyrics/...` lines the
+  // agent puts in the ```audio block (see parse()).
+  ctx.AddDialog({
+    id: "details",
+    title: "Song details",
+    size: "normal",
+    render: (view, props) => {
+      const src = props && props.data ? props.data.src : null
+      const item =
+        (src && metaBySrc.get(src)) ||
+        (src && S.playlist.find((it) => it.src === src)) ||
+        { label: S.label || (src ? basename(src) : "Audio"), src: src || S.src }
+      const d = (item.src && durations.get(item.src)) || 0
+      const key = ["details", changed.Version(), item.src, (item.lyrics || "").length, Math.floor(d)].join("|")
+      return view.Memo("details", key, () => {
+        const fields = [
+          ["Artist", item.artist],
+          ["Album", item.album],
+          ["Genre", item.genre],
+          ["Mood", item.mood],
+          ["Year", item.year],
+          ["BPM", item.bpm],
+          ["Key", item.key],
+        ].filter((f) => f[1])
+        const lyricLines = item.lyrics ? item.lyrics.split(/\n/) : []
+        const rows = [
+          ...(d ? [["Duration", fmt(d)]] : []),
+          ...fields,
+        ]
+        return ui.col({ w: "full" }, [
+          ui.dialogHeader({
+            title: item.label,
+            description: item.artist || item.genre || "Song details",
+            badge: d ? fmt(d) : undefined,
+          }),
+          ui.col({ gap: 16, w: "full", pad: 16 }, [
+            ...(rows.length || item.notes
+              ? [
+                  ui.frame({ direction: "col", w: "full", gap: 8, pad: 12, fill: "surface-1", radius: 10 }, [
+                    ...rows.map((f) =>
+                      ui.row({ gap: 12, align: "center" }, [
+                        ui.text(f[0], { w: 72, size: 12, weight: "semibold", color: "text-weak" }),
+                        ui.text(f[1], { size: 13, wrap: true }),
+                      ]),
+                    ),
+                    ...(item.notes ? [ui.text(item.notes, { size: 12, color: "text-weak", wrap: true })] : []),
+                  ]),
+                ]
+              : []),
+            ui.col({ gap: 8, w: "full" }, [
+              ui.text("LYRICS", { size: 11, weight: "semibold", color: "text-weak", tracking: 1 }),
+              ...(lyricLines.length
+                ? [
+                    ui.frame({ direction: "col", w: "full", gap: 3, pad: 14, fill: "surface-1", radius: 10 }, [
+                      ui.col({ gap: 1 }, lyricLines.map((l) => ui.text(l || " ", { size: 13, lineHeight: 20, wrap: true }))),
+                    ]),
+                  ]
+                : [ui.text("No lyrics or details were provided for this track.", { size: 12, color: "text-weak" })]),
+            ]),
+            ...(item.src ? [ui.text(item.src, { size: 11, color: "text-weak", mono: true, truncate: true })] : []),
+          ]),
+        ])
+      })
+    },
+  })
+
+  ctx.AddCodeBlock({
+    id: "audio",
+    languages: ["audio", "music", "player"],
+    render: (view, props) => {
+      const { items, loop, autoplay } = parse(props.code)
+      if (!items.length) return null
+      return renderPlayer(view, items, { loop, autoplay })
+    },
+  })
+
+  ctx.AddFileViewer({
+    id: "audio-file",
+    title: "Audio player",
+    extensions: Object.keys(MIME),
+    render: (view, props) => {
+      let src = String(props.path || "")
+      if (!src || /^https?:\/\//i.test(src)) return null
+      if (!src.startsWith("/") && props.directory) {
+        src = String(props.directory).replace(/\/$/, "") + "/" + src.replace(/^\.\//, "")
+      }
+      return renderPlayer(view, [{ label: basename(src), src }], {})
+    },
+  })
+
+  // Play/Pause button only, in the session.header slot (end of the session
+  // header, before the usage numbers). Render the bare button with NO
+  // full-width wrapper: this slot is an inline spot, and a w:"full" row
+  // here expands to swallow the header, squeezing the title/usage out.
+  // Hidden until a track is loaded.
+  ctx.AddSlot({
+    id: "transport",
+    at: "session.header",
+    render: (view, props) => {
+      if (!S.src) return null
+      const sessionId = props && props.sessionId ? props.sessionId : undefined
+      const found = locateSrc(S.src, S.label, sessionId)
+      const msgId = found ? found.sessionId + "/" + found.messageId : ""
+      const key = ["transport", changed.Version(), S.status, S.src, msgId].join("|")
+      return view.Memo("transport", key, () =>
+        ui.frame({ direction: "row", gap: 4, align: "center", fill: "surface-1", radius: 8, px: 4, py: 3 }, [
+          tip((S.status === "playing" ? "Pause" : S.status === "paused" ? "Resume" : "Play") + " · " + S.label, ui.iconButton({
+            icon: S.status === "playing" ? "pause" : "play",
+            label: S.status === "playing" ? "Pause" : S.status === "paused" ? "Resume" : "Play",
+            size: "small",
+            variant: "ghost",
+            disabled: S.status === "loading",
+            onPress: view.Handler(() => playPauseCurrent()),
+          })),
+          tip("Show player · " + S.label, ui.iconButton({
+            icon: "arrow-up-right",
+            label: "Show player",
+            size: "small",
+            variant: "ghost",
+            disabled: !found,
+            onPress: view.Handler(() => {
+              const hit = locateSrc(S.src, S.label, sessionId)
+              if (!hit) {
+                ConsoleSvc.Error(`small-audio: jump-to-player: no message found for ${S.src} in any open tab`)
+                return
+              }
+              jumpToPlayer(hit)
+            }),
+          })),
+        ]),
+      )
+    },
+  })
+
+  try {
+    ctx.Disposing.Connect(() => safe(() => Audio.Stop()))
+  } catch (err) {}
+})
