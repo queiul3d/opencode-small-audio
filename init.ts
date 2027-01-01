@@ -318,30 +318,27 @@ export default plugin.defineWindow((ctx) => {
     ]
     if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: o.fill || "accent" })
     const active = !o.disabled
+    // The interactive layer is a frame with onDrag (down/move/up + fx in
+    // 0..1); canvas pointer events did not register clicks reliably, and
+    // the canvas child only draws the bar.
     const props = {
-      h: H,
-      viewBox: [W, H],
-      label: o.label || "bar",
+      direction: "row", align: "center", h: H,
       cursor: active ? "pointer" : "default",
-      shapes,
-      onPointerDown: view.Handler((ev) => {
-        if (!active || !ev || typeof ev.nx !== "number") return
-        o.down && o.down(Math.max(0, Math.min(1, ev.nx)))
-      }),
-      onPointerMove: view.Handler((ev) => {
-        if (!active || !ev || typeof ev.nx !== "number") return
-        o.move && o.move(Math.max(0, Math.min(1, ev.nx)))
-      }),
-      onPointerUp: view.Handler((ev) => {
-        if (!active) return
-        const nx = ev && typeof ev.nx === "number" ? Math.max(0, Math.min(1, ev.nx)) : null
-        o.up && o.up(nx)
+      label: o.label || "bar",
+      onDrag: view.Handler((ev) => {
+        if (!active || !ev) return
+        const f = typeof ev.fx === "number" ? Math.max(0, Math.min(1, ev.fx)) : null
+        if (ev.phase === "down") { if (f !== null && o.down) o.down(f) }
+        else if (ev.phase === "move") { if (f !== null && o.move) o.move(f) }
+        else if (ev.phase === "up") { if (o.up) o.up(ev.cancelled ? null : f) }
       }),
     }
     if (o.key) props.key = o.key
     if (o.w !== undefined) props.w = o.w
     if (o.grow !== undefined) props.grow = o.grow
-    return ui.canvas(props)
+    return ui.frame(props, [
+      ui.canvas({ w: "full", h: H, viewBox: [W, H], shapes }),
+    ])
   }
 
   function seekBarNode(view, pos, dur, extra) {
@@ -350,17 +347,17 @@ export default plugin.defineWindow((ctx) => {
       label: "Seek",
       frac: dur > 0 ? pos / dur : 0,
       disabled,
+      // No fire() during down/move: the bar applies the seek on release and
+      // any redraw mid-drag risks dropping the gesture.
       down: (f) => {
         if (disabled) return
         seekDrag = true
         S.scrubbing = true
         S.scrubPos = f * dur
-        fire()
       },
       move: (f) => {
         if (!seekDrag || disabled) return
         S.scrubPos = f * dur
-        fire()
       },
       up: (f) => {
         if (!seekDrag) return
@@ -376,9 +373,9 @@ export default plugin.defineWindow((ctx) => {
     return flatBar(view, Object.assign({
       label: "Volume",
       frac: S.muted ? 0 : S.volume,
-      down: (f) => { volDrag = true; setVolume(f) },
-      move: (f) => { if (volDrag) setVolume(f) },
-      up: (f) => { if (!volDrag) return; volDrag = false; if (f !== null) setVolume(f) },
+      down: (f) => { volDrag = true; setVolume(f, true) },
+      move: (f) => { if (volDrag) setVolume(f, true) },
+      up: (f) => { if (!volDrag) return; volDrag = false; setVolume(f !== null ? f : S.volume) },
     }, extra || {}))
   }
 
@@ -419,6 +416,10 @@ export default plugin.defineWindow((ctx) => {
           }
           if (cleared) { attachedVersion++; fire() }
         }
+        // While the user is dragging a bar (seek/volume), skip ticking and
+        // redraws: a re-render mid-gesture can drop the drag before its up
+        // phase, leaving the seek uncommitted.
+        if (S.scrubbing || volDrag) continue
         if (S.status !== "playing") { lastSec = -1; continue }
         // Smooth clock: advance from Date.now() and only correct against the
         // host's Audio.Position() when it drifts >1.2s. Resetting the clock
@@ -857,11 +858,11 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  function setVolume(v) {
+  function setVolume(v, silent) {
     S.volume = Math.max(0, Math.min(1, v))
     if (S.volume > 0) { S.muted = false; S.prevVolume = S.volume }
     safe(() => Audio.SetVolume(S.muted ? 0 : S.volume))
-    fire()
+    if (!silent) fire()
   }
 
   function toggleMute() {
