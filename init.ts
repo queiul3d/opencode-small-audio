@@ -348,6 +348,39 @@ export default plugin.defineWindow((ctx) => {
     return ui.box(props, [slider, overlay])
   }
 
+  // Thumb-less volume slider: same overlay trick as the seek bar — real
+  // ui.slider underneath handles input, canvas on top paints the track/fill.
+  function volumeBarNode(view, extra) {
+    const o = extra || {}
+    const W = 1000, H = 100, barH = 20, y = (H - barH) / 2
+    const frac = S.muted ? 0 : Math.max(0, Math.min(1, S.volume))
+    const fillW = frac <= 0 ? 0 : Math.max(barH, frac * W)
+    const shapes = [
+      { kind: "rect", rect: [0, 0, W, H], fill: o.bg || "surface-1" },
+      { kind: "rect", rect: [0, y, W, barH], radius: barH / 2, fill: "surface-3" },
+    ]
+    if (fillW > 0) shapes.push({ kind: "rect", rect: [0, y, fillW, barH], radius: barH / 2, fill: "accent" })
+    const slider = ui.slider({
+      key: "volume-slider",
+      w: "full",
+      value: Math.round((S.muted ? 0 : S.volume) * 100),
+      min: 0, max: 100, step: 1, size: "small",
+      onChange: view.Handler((ev) => {
+        if (ev && typeof ev.numberValue === "number") setVolume(ev.numberValue / 100)
+      }),
+    })
+    const overlay = ui.canvas({
+      pin: { left: 0, top: 0, right: 0, bottom: 0 },
+      w: "full",
+      h: "full",
+      viewBox: [W, H],
+      shapes,
+    })
+    const props = { w: o.w !== undefined ? o.w : 90 }
+    if (o.key) props.key = o.key
+    return ui.box(props, [slider, overlay])
+  }
+
   function clockPos() {
     if (S.status === "playing") {
       const p = S.offset + (Date.now() - S.segStart) / 1000
@@ -994,15 +1027,7 @@ export default plugin.defineWindow((ctx) => {
               tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
               ...(items.length > 1 ? [tip(S.autoplay ? "Auto-next: on" : "Auto-next: off", ui.iconButton({ icon: "chevron-double-right", label: "Auto-next", size: "small", variant: S.autoplay ? "primary" : "ghost", pressed: S.autoplay, onPress: view.Handler(() => { S.autoplay = !S.autoplay; fire() }) }))] : []),
               tip(S.muted ? "Unmute" : "Mute", ui.iconButton({ icon: S.muted ? "volume-off" : "volume-on", label: S.muted ? "Unmute" : "Mute", size: "small", variant: "ghost", pressed: S.muted, onPress: view.Handler(() => toggleMute()) })),
-              ui.slider({
-                key: "volume",
-                w: 90,
-                value: Math.round((S.muted ? 0 : S.volume) * 100),
-                min: 0, max: 100, step: 1, size: "small",
-                onChange: view.Handler((ev) => {
-                  if (ev && typeof ev.numberValue === "number") setVolume(ev.numberValue / 100)
-                }),
-              }),
+              volumeBarNode(view, { key: "volume", w: 90 }),
             ]),
           ]),
           ...(S.status === "error" ? [ui.text(S.error || "playback failed", { size: 12, color: "status-danger" })] : []),
@@ -1249,15 +1274,7 @@ export default plugin.defineWindow((ctx) => {
                     tip(S.loop ? "Loop: on" : "Loop: off", ui.iconButton({ icon: "loop", label: "Loop", size: "small", variant: S.loop ? "primary" : "ghost", pressed: S.loop, onPress: view.Handler(() => { S.loop = !S.loop; fire() }) })),
                     ...(S.playlist.length > 1 ? [tip(S.autoplay ? "Auto-next: on" : "Auto-next: off", ui.iconButton({ icon: "chevron-double-right", label: "Auto-next", size: "small", variant: S.autoplay ? "primary" : "ghost", pressed: S.autoplay, onPress: view.Handler(() => { S.autoplay = !S.autoplay; fire() }) }))] : []),
                     tip(S.muted ? "Unmute" : "Mute", ui.iconButton({ icon: S.muted ? "volume-off" : "volume-on", label: S.muted ? "Unmute" : "Mute", size: "small", variant: "ghost", pressed: S.muted, onPress: view.Handler(() => toggleMute()) })),
-                    ui.slider({
-                      key: "bar-volume", w: 90,
-                      value: Math.round((S.muted ? 0 : S.volume) * 100),
-                      min: 0, max: 100, step: 1, size: "small",
-                      onChange: view.Handler((ev) => {
-                        if (ev && typeof ev.numberValue !== "number") return
-                        setVolume(ev.numberValue / 100)
-                      }),
-                    }),
+                    volumeBarNode(view, { key: "bar-volume", w: 90 }),
                   ]),
                 ]),
                 ...(S.status === "error" ? [ui.text(S.error || "playback failed", { size: 12, color: "status-danger" })] : []),
